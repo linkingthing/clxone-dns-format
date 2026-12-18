@@ -1,0 +1,711 @@
+package format
+
+// state.dat (next/schema/04_state_file.md). The plugin creates and writes
+// the file; the agent reads it (StateReader, state_reader.go) and writes
+// only the command ring. The records below mirror src/clxg_state.h;
+// binary.Size equals the C sizeof (cross test).
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"net/netip"
+	"strings"
+)
+
+const (
+	STSectionStatus         uint32 = 1
+	STSectionOnline         uint32 = 2
+	STSectionDomains        uint32 = 3
+	STSectionCache          uint32 = 4
+	STSectionGlsbStats      uint32 = 5
+	STSectionCounters       uint32 = 6
+	STSectionCmdRing        uint32 = 7
+	STSectionEventRing      uint32 = 8
+	STSectionTunnelClients  uint32 = 9
+	STSectionTunnelZones    uint32 = 10
+	STSectionRateStats      uint32 = 11 // optional, format 1.1 (05_sec.md 11.5)
+	STSectionViewRec        uint32 = 12 // optional, format 1.2 (04_state_file.md 7.5)
+	STSectionSecEventRing   uint32 = 13 // required, format 3.0: security events 3, 4, 8 (04 8.2)
+	STSectionSchedEventRing uint32 = 14 // required, format 3.0: scheduling events 1, 2, 7 (04 8.2)
+)
+
+// Event rings (04 8.2, format 3.0): EventReader takes one of these.
+const (
+	RingSystem   = iota // section 8: type 6 and later "other" types
+	RingSecurity        // section 13: types 3, 4, 8
+	RingSchedule        // section 14: types 1, 2, 7, 9
+)
+
+const (
+	SizeSTStatus     = 256
+	SizeSTOnline     = 512
+	SizeSTDomain     = 352
+	SizeSTCache      = 216
+	SizeSTGlsbStat   = 88
+	SizeSTCounters   = 7984
+	SizeSTCmd        = 256
+	SizeSTEvent      = 1152 // 5.0 (type 9 glsb_domain, 04 8.3); 896 in 2.0..4.0, 704 in 1.3, 512 before
+	SizeSTTunClient  = 88
+	SizeSTTunZone    = 1560
+	SizeSTRateStat   = 64
+	SizeSTViewRec    = 32
+	STMaxViews       = 64 // COUNTERS views and VIEW_REC rows
+	STRingHeaderSize = 64
+
+	STFlagInUse     uint32 = 1 << 0
+	STFlagTombstone uint32 = 1 << 1
+
+	OnlineSubnet uint32 = 1 << 2
+	// OnlineWhite, OnlineBlack, OnlineLocked (11-25) show what this
+	// node's loaded sec.snap lists say about the entry's address: in the
+	// whitelist, in the blacklist, manual ban running (OnlineListFlags,
+	// iplist.go). Set by the plugin's queries and cleaner, never by
+	// commands; network entries never carry them.
+	OnlineWhite uint32 = 1 << 3
+	OnlineBlack uint32 = 1 << 4
+	// OnlineAutoBan: an entry ban is running (automatic, or command 2);
+	// its end is BanUntilMs, its mode BanMode. BanUntilMs is not the
+	// manual ban's end (that is in sec.snap only).
+	OnlineAutoBan uint32 = 1 << 5
+	OnlineLocked  uint32 = 1 << 6
+	OnlineGeo     uint32 = 1 << 7 // region/ISP looked up in geo.snap (plugin 11-18, proposed for 04 section 4)
+)
+
+// Security denial event (type 3): data[272+8] is a flags byte since
+// state.dat minor 1 (04 section 8.3); zero in files of minor 0.
+const (
+	EventDenyFlagsOff       = 272 + 8
+	EventDenyObserved uint8 = 1 << 0 // observation mode: action and counted describe what was not carried out
+)
+
+// Rate limit event (type 8): data[272+15] is a flags byte with the same bit
+// 0 as type 3 (04 section 8.3, 11-23); always zero in earlier plugins.
+const (
+	EventRateLimitFlagsOff       = 272 + 15
+	EventRateLimitObserved uint8 = 1 << 0 // observation mode: action is the rule's, not carried out
+)
+
+// Security denial event (type 3): data[284..288) is a u32, the number of
+// denials the event stands for (04 section 8.3, 11-25): the plugin writes at
+// most one such event a second per client address and reason, merging the
+// rest into the next one. 0 in events of earlier plugins, which wrote every
+// denial: read it as 1 (DenyMerged).
+const EventDenyMergedOff = 284
+
+// DenyMerged is the number of denials a type 3 event stands for (at least 1).
+func (e *STEvent) DenyMerged() uint32 {
+	n := binary.LittleEndian.Uint32(e.Data[EventDenyMergedOff:])
+	if n == 0 {
+		return 1
+	}
+	return n
+}
+
+// StateFormatMajor is the state.dat format major version this library
+// reads and the plugin writes (04 section 9). 5 (5.0, 12-17, plan 46):
+// type 9 carries the actual query name in the common qname and the GLSB
+// domain's own name at 848..1104 (len 1104), via_alias is retired; st_event
+// grew from 896 to 1152 bytes; 4.x files are not read (04 8.2). 4 (4.0,
+// 12-09): st_online lost the hourly counts (HourDay, HourQueries,
+// HourServfail, HourDenied); Day and DayQueries keep the gray daily limit's
+// count and the rest is reserved. 3 (3.0): two required event rings were
+// added (sections 13, 14), section 8 keeps only system events, STATUS
+// gained instance_id and degraded bit 8 is retired. 3.1 (12-07) made
+// st_online byte 27 (was padding) BanReason.
+const (
+	StateFormatMajor uint16 = 5
+	StateFormatMinor uint16 = 0
+)
+
+// BanReasonNone is STOnline.BanReason with no entry ban (04 section 4, 3.1).
+const BanReasonNone uint8 = 0xFF
+
+// Names in an event (04 section 8.3; state.dat 1.3, 11-23; 2.0, 11-25):
+// NUL-padded UTF-8 cut on a character boundary (TruncUTF8). The GLSB
+// domain's field is 256 bytes (at most 255: a domain name is at most 253, so
+// it is never cut); every other name field is 64 bytes (at most 63).
+const (
+	EventNameSize       = 64
+	EventNameMax        = 63
+	EventDomainNameSize = 256
+	EventDomainNameMax  = 255
+	EventViewOff        = 336 // every type: the view's name (empty for type 6)
+	EventDomainOff      = 400 // types 1, 2, 7: the GLSB domain's own name (the query may be an alias)
+	EventName1Off       = 656 // types 1, 2: resource pool; type 8: rate limit rule
+	EventName2Off       = 720 // types 1, 2: topology rule
+	EventName3Off       = 784 // type 2: target (service IP:port, record value)
+	EventLenCommon      = EventViewOff + EventNameSize
+)
+
+// EventNameFieldSize is the size of the name field at data offset off.
+func EventNameFieldSize(off int) int {
+	if off == EventDomainOff {
+		return EventDomainNameSize
+	}
+	return EventNameSize
+}
+
+// EventLen is the data length (st_event.len) the plugin writes for an
+// event type: through the last name field the type carries.
+func EventLen(eventType uint16) uint16 {
+	switch eventType {
+	case 1:
+		return EventName2Off + EventNameSize
+	case 2:
+		return EventName3Off + EventNameSize
+	case 7:
+		return EventDomainOff + EventDomainNameSize
+	case 8:
+		return EventName1Off + EventNameSize
+	case 9: // its own layout to the end of data: glsb_domain at 848..1104 (EventSchedGlsbDomainOff)
+		return EventSchedGlsbDomainOff + EventSchedGlsbDomainSize
+	}
+	return EventLenCommon
+}
+
+// Name returns the name field at data offset off ("" when the event's len
+// does not cover it).
+func (e *STEvent) Name(off int) string {
+	n := EventNameFieldSize(off)
+	if off < 0 || off+n > len(e.Data) || int(e.Len) < off+n {
+		return ""
+	}
+	b := e.Data[off : off+n]
+	if i := bytes.IndexByte(b, 0); i >= 0 {
+		b = b[:i]
+	}
+	return string(b)
+}
+
+// TruncUTF8 cuts s to at most max bytes without splitting a UTF-8
+// character (clxg_utf8_cut): it stops at an embedded NUL; when longer than
+// max it backs up over continuation bytes (10xxxxxx).
+func TruncUTF8(s string, max int) string {
+	if i := strings.IndexByte(s, 0); i >= 0 {
+		s = s[:i]
+	}
+	if len(s) <= max {
+		return s
+	}
+	n := max
+	for n > 0 && s[n]&0xC0 == 0x80 {
+		n--
+	}
+	return s[:n]
+}
+
+// Command types (8.1).
+const (
+	// CmdUnlockIP ends the entry ban (automatic ban) of an address or
+	// network entry on this node; arguments EncodeUnlockArgs. It does not
+	// touch the lists: a manual ban is removed from sec.snap's IP_LISTS.
+	CmdUnlockIP uint16 = 1
+	// 2..6 are not used (11-25): the lists and the manual ban are
+	// sec.snap's IP_LISTS (SecParams.IPLists); the plugin answers
+	// CmdBadArgs to any type it does not know.
+	CmdFlushCache    uint16 = 7
+	CmdClearCounters uint16 = 8
+)
+
+// CmdIPArgsSize is the argument size of type 1 (04 8.1).
+const CmdIPArgsSize = 24
+
+// Flags of CmdUnlockIP (args[2], 11-25); independent of each other.
+const (
+	// CmdUnlockClearViolations clears the entry's violation count (and,
+	// with CmdUnlockCascade, the counts of the network's address entries).
+	// The page's "清零违规计数", ticked by default.
+	CmdUnlockClearViolations uint8 = 1 << 0
+	// CmdUnlockCascade: for a network entry, also ends the entry bans of
+	// its address entries. The page's "连带解除网段下的地址", unticked by
+	// default; ignored for an address.
+	CmdUnlockCascade uint8 = 1 << 1
+)
+
+// EncodeUnlockArgs builds the 24 arguments of CmdUnlockIP with the two
+// options of the page's unlock dialog (需求 04 在线 IP 23): family, prefix
+// length (32/128 for an address, the mask length for a network), flags, the
+// address masked to the prefix (IPv4 as ::ffff:a.b.c.d), 4 reserved bytes
+// (0). An IPv4-mapped IPv6 prefix is taken as IPv4.
+func EncodeUnlockArgs(p netip.Prefix, clearViolations, cascade bool) ([]byte, error) {
+	if !p.IsValid() || p.Addr().Zone() != "" {
+		return nil, fmt.Errorf("ip command: invalid prefix %v", p)
+	}
+	a, bits := p.Addr(), p.Bits()
+	if a.Is4In6() {
+		if bits < 96 {
+			return nil, fmt.Errorf("ip command: IPv4-mapped prefix %v shorter than /96", p)
+		}
+		a, bits = a.Unmap(), bits-96
+	}
+	if bits == 0 {
+		return nil, fmt.Errorf("ip command: prefix length 0")
+	}
+	m, err := a.Prefix(bits)
+	if err != nil {
+		return nil, err
+	}
+	b := make([]byte, CmdIPArgsSize)
+	b[0] = 6
+	if a.Is4() {
+		b[0] = 4
+	}
+	b[1] = uint8(bits)
+	if clearViolations {
+		b[2] |= CmdUnlockClearViolations
+	}
+	if cascade {
+		b[2] |= CmdUnlockCascade
+	}
+	a16 := m.Addr().As16()
+	copy(b[4:20], a16[:])
+	return b, nil
+}
+
+type STFileVer struct {
+	LoadedVersion uint64
+	LastError     uint32
+	_             uint32
+}
+
+type STStatus struct {
+	Seq                uint32
+	DomainHashSeed     uint32
+	PluginVersion      [32]byte
+	StartedAtMs        uint64
+	HeartbeatMs        uint64
+	Files              [6]STFileVer
+	SupportedMajorMin  [6]uint16
+	SupportedMajorMax  [6]uint16
+	Degraded           uint32
+	_                  uint32
+	HealthLastUpdateMs uint64
+	CmdDoneID          uint64
+	CmdLastResult      uint32
+	_                  uint32
+	// InstanceID (offset 208, format 3.0) tells which state.dat a progress
+	// file belongs to: inodes are reused after a rebuild (04 8.4).
+	InstanceID uint64
+	_          [40]byte
+}
+
+// STOnline is one ONLINE entry (04 section 4). BanReason (3.1, 12-07):
+// the reason that started the entry ban, its number in 05_sec.md 4.4 (0..15,
+// the bit index of the type 4 event's reason); BanReasonNone when there is
+// none or it ended. Read it only while OnlineAutoBan is set and BanUntilMs is
+// in the future; in files of minor 0 the byte is padding and reads 0.
+type STOnline struct {
+	Seq             uint32
+	Flags           uint32
+	Addr            [16]byte
+	Family          uint8
+	PrefixLen       uint8
+	BanMode         uint8
+	BanReason       uint8
+	QosLimit        uint32
+	BanUntilMs      uint64
+	FirstSeenMs     uint64
+	LastSeenMs      uint64
+	Parent          uint32
+	Children        uint32
+	Region          [4]uint32
+	ISP             uint32
+	ASN             uint32
+	CurConcurrency  int64
+	TotalQueries    uint64
+	AuthAnswers     uint64
+	ErrResponses    uint64
+	DeniedQueries   uint64
+	DenyReasons     uint32
+	Violations      uint32
+	WindowStartMs   uint64
+	WinRequests     uint32
+	WinUntrust      uint32
+	WinAbnormalType uint32
+	WinRD0          uint32
+	WinServfail     uint32
+	WinLowTTL       uint32
+	_               [4]uint32
+	Day             uint32 // local YYYYMMDD that DayQueries counts (4.0)
+	DayQueries      uint32 // queries on that local day (the gray daily limit)
+	_               [320]byte
+}
+
+type STDomain struct {
+	Seq           uint32
+	Flags         uint32
+	NameHash      uint64
+	ActiveClients int64
+	Requests      uint64
+	Denied        uint64
+	ErrResponses  uint64
+	V4Requests    uint64
+	V6Requests    uint64
+	FirstSeenMs   uint64
+	LastSeenMs    uint64
+	WinNo         uint32
+	WinRequests   uint32
+	NameLen       uint8
+	Labels        uint8
+	_             [6]byte
+	Name          [255]byte
+	_             [1]byte
+}
+
+type STTunClient struct {
+	Seq           uint32
+	Flags         uint32
+	Addr          [16]byte
+	Family        uint8
+	_             [3]byte
+	WinNo         uint32
+	SigHits       uint32
+	AbnormalNames uint32
+	QdStartWin    uint32
+	QdTotal       uint32
+	QdHits        uint32
+	_             uint32
+	HitUntilMs    [3]uint64
+	LastSeenMs    uint64
+}
+
+type STTunZone struct {
+	Seq             uint32
+	Flags           uint32
+	NameHash        uint64
+	NameLen         uint8
+	_               [7]byte
+	Name            [256]byte
+	CdStartWin      uint32
+	CdTotal         uint32
+	CdCounts        [36]uint32
+	SrStartWin      uint32
+	SrResponses     uint32
+	SrQueryBytes    uint64
+	SrResponseBytes uint64
+	ScWin           uint32
+	ScNames         uint32
+	ScLenSum        uint64
+	ScEstimate      uint32
+	_               uint32
+	ScHLL           [1024]byte
+	LtStartWin      uint32
+	LtTotal         uint32
+	LtLow           uint32
+	_               uint32
+	HitUntilMs      [4]uint64
+	LastSeenMs      uint64
+}
+
+type STCacheTarget struct {
+	Kind     uint8
+	_        [3]byte
+	TargetID uint32
+}
+
+type STCache struct {
+	Seq       uint32
+	Flags     uint32
+	NameID    uint32
+	RRType    uint16
+	Family    uint8
+	PrefixLen uint8
+	Net       [16]byte
+	DomainID  uint32
+	ConfigGen uint32
+	PoolID    uint32
+	Count     uint8
+	_         [3]byte
+	ExpireMs  uint64
+	Targets   [20]STCacheTarget
+}
+
+type STGlsbStat struct {
+	Seq                uint32
+	Flags              uint32
+	DomainID           uint32
+	PoolID             uint32
+	TargetKind         uint8
+	_                  [3]byte
+	TargetID           uint32
+	Selected           uint64
+	SelectedDegraded   uint64
+	CacheHits          uint64
+	SchedFailNodata    uint64
+	FallbackUsed       uint64
+	LocalResolve       uint64
+	Dropped            uint64
+	FailRcodeRewritten uint64
+}
+
+// STRateStat is one RATE_STATS row: the counters of one rate limit rule.
+type STRateStat struct {
+	Seq        uint32
+	Flags      uint32
+	RuleID     uint32
+	_          uint32
+	Matched    uint64
+	Over       uint64
+	Denied     uint64
+	LastOverMs uint64
+	GoneMs     uint64
+	_          uint64
+}
+
+type STViewCounter struct {
+	Name         [64]byte
+	Queries      uint64
+	Denied       uint64
+	ErrResponses uint64
+}
+
+// STViewRec is one VIEW_REC row (04_state_file.md 7.5): the recursion
+// scheduling counters of the COUNTERS view with the same index.
+type STViewRec struct {
+	Handled       uint64
+	Rewritten     uint64
+	DnssecSkipped uint64
+	OutsideWindow uint64
+}
+
+type STCounters struct {
+	TotalQueries uint64
+	Denied       uint64
+	ErrResponses uint64
+	NewV4        uint64
+	NewV6        uint64
+	ByQtype      [256]uint64
+	Internal     [32]uint64
+	ViewCount    uint32
+	_            uint32
+	Views        [STMaxViews]STViewCounter
+}
+
+type STCmd struct {
+	ID         uint64
+	Type       uint16
+	Len        uint16
+	_          uint32
+	DeadlineMs uint64 // CLOCK_REALTIME ms; the plugin does not run the command after it (result CmdExpired); 0 = none
+	Args       [232]byte
+}
+
+// Command results (04_state_file.md 8.1).
+const (
+	CmdOK      uint32 = 0
+	CmdBadArgs uint32 = 1
+	CmdFull    uint32 = 2
+	CmdExpired uint32 = 3
+)
+
+// CmdArgsMax is the largest command argument size.
+const CmdArgsMax = 232
+
+type STEvent struct {
+	Seq      uint64
+	TimeMs   uint64
+	Type     uint16
+	Len      uint16
+	Family   uint8
+	_        [3]byte
+	Client   [16]byte
+	DomainID uint32
+	RuleID   uint32
+	Data     [1104]byte // 848 in 2.0..4.0, 656 in 1.3, 464 before
+}
+
+type STEventCommon struct {
+	Qtype     uint16
+	EcsFamily uint8
+	EcsPrefix uint8
+	QnameLen  uint8
+	ViewIndex uint8
+	_         uint16
+	EcsAddr   [16]byte
+	Qname     [248]byte
+}
+
+// Scheduling change (event type 9, state.dat 5.0, 04_state_file.md 8.3
+// "type 9", plan 22 2.3, plan 46). The common part (data[0..272)) is the
+// one of every type: its query-name field is the actual query name (an alias
+// when queried through one). The fixed fields follow at 272, the names at
+// 336 (view), 400 (pool), 464 (pool rule), 528 (member rule), each 64 bytes,
+// the candidate list at 592 (256 bytes), and the GLSB domain's own name at
+// 848 (256 bytes, wire format): len 1104. data[328] (former via_alias) is
+// reserved, written 0.
+const (
+	EventTypeSchedChange uint16 = 9
+
+	EventSchedKindOff        = 272 // 1 initial, 2 change, 3 back after switching
+	EventSchedKeyFamilyOff   = 273
+	EventSchedKeyPrefixOff   = 274
+	EventSchedCandWrittenOff = 275
+	EventSchedChangedOff     = 276 // u32, EventSchedChanged* bits
+	EventSchedSwitchesOff    = 280 // u32
+	EventSchedBeforePoolOff  = 284 // u32
+	EventSchedAfterPoolOff   = 288 // u32
+	EventSchedPoolRuleOff    = 292 // u32 (part of the key)
+	EventSchedBeforeOff      = 296 // result, level, alg, flags
+	EventSchedAfterOff       = 300 // result, level, alg, flags
+	EventSchedCandTotalOff   = 304 // u16
+	EventSchedBeforeWhyOff   = 306
+	EventSchedAfterWhyOff    = 307
+	EventSchedKeySubnetOff   = 308 // 16 bytes, IPv4 as ::ffff:a.b.c.d
+	EventSchedHeldSOff       = 324 // u32
+	// data[328] was via_alias (retired in 5.0): reserved, written 0
+	EventSchedPoolNameOff    = 400 // 64 bytes (not the 256-byte domain field of types 1, 2, 7)
+	EventSchedPoolRuleName   = 464
+	EventSchedMemberRuleName = 528
+	EventSchedCandsOff       = 592
+	EventSchedCandsSize      = 256
+	EventSchedGlsbDomainOff  = 848 // the GLSB domain's own name, wire format
+	EventSchedGlsbDomainSize = 256
+)
+
+// Event kinds of type 9 (data[272]).
+const (
+	EventSchedInitial uint8 = 1
+	EventSchedChange  uint8 = 2
+	EventSchedBack    uint8 = 3
+)
+
+// Decision flags of type 9 (data[299], data[303]).
+const (
+	EventSchedFlagStale        uint8 = 1 << 0 // a member of the compared set has expired health
+	EventSchedFlagFallbackPool uint8 = 1 << 1
+	EventSchedFlagRandom       uint8 = 1 << 2 // dynamic load took the random half (not compared)
+)
+
+// "changed" bits of type 9 (data[276]).
+const (
+	EventSchedChangedResult uint32 = 1 << 0 // result or why
+	EventSchedChangedPool   uint32 = 1 << 1 // pool or the fallback pool flag
+	// bit 2 not used: the topology rules are part of the key
+	EventSchedChangedLevel  uint32 = 1 << 3 // level or algorithm
+	EventSchedChangedSet    uint32 = 1 << 4 // targets / candidates
+	EventSchedChangedStale  uint32 = 1 << 5
+	EventSchedChangedSnap   uint32 = 1 << 6 // glsb.snap version changed in between
+	EventSchedChangedHealth uint32 = 1 << 7 // health.tbl updated in between
+)
+
+// SchedDecision is one side (before / after) of a type 9 event.
+type SchedDecision struct {
+	Result, Level, Alg, Flags, Why uint8
+	PoolID                         uint32
+}
+
+// SchedChange is the decoded type 9 event.
+type SchedChange struct {
+	QName         string // the actual query name (the common qname field; an alias if queried through one)
+	GlsbDomain    string // the GLSB domain's own name (at 848)
+	Kind          uint8
+	KeySubnet     netip.Prefix
+	Changed       uint32
+	Switches      uint32
+	PoolRuleID    uint32
+	MemberRuleID  uint32 // st_event.rule_id
+	Before, After SchedDecision
+	HeldS         uint32
+	CandTotal     uint16
+	CandWritten   uint8
+	View          string
+	Pool          string
+	PoolRule      string
+	MemberRule    string
+	Candidates    []string // in the order written (ascending member stable id)
+}
+
+func eventField(e *STEvent, off, size int) string {
+	if int(e.Len) < off+size {
+		return ""
+	}
+	b := e.Data[off : off+size]
+	if i := bytes.IndexByte(b, 0); i >= 0 {
+		b = b[:i]
+	}
+	return string(b)
+}
+
+// SchedChange decodes a type 9 event; ok is false for another type.
+func (e *STEvent) SchedChange() (c SchedChange, ok bool) {
+	if e.Type != EventTypeSchedChange {
+		return c, false
+	}
+	le := binary.LittleEndian
+	d := e.Data[:]
+	n := int(d[4])
+	if n > 248 {
+		n = 248
+	}
+	c.QName = WireToText(d[24 : 24+n])
+	c.GlsbDomain = WireToText([]byte(eventField(e, EventSchedGlsbDomainOff, EventSchedGlsbDomainSize)))
+	c.Kind = d[EventSchedKindOff]
+	var a16 [16]byte
+	copy(a16[:], d[EventSchedKeySubnetOff:EventSchedKeySubnetOff+16])
+	a := netip.AddrFrom16(a16)
+	if d[EventSchedKeyFamilyOff] == 4 {
+		a = a.Unmap()
+	}
+	if p, err := a.Prefix(int(d[EventSchedKeyPrefixOff])); err == nil {
+		c.KeySubnet = p
+	}
+	c.Changed = le.Uint32(d[EventSchedChangedOff:])
+	c.Switches = le.Uint32(d[EventSchedSwitchesOff:])
+	c.PoolRuleID = le.Uint32(d[EventSchedPoolRuleOff:])
+	c.MemberRuleID = e.RuleID
+	c.Before = SchedDecision{d[EventSchedBeforeOff], d[EventSchedBeforeOff+1], d[EventSchedBeforeOff+2],
+		d[EventSchedBeforeOff+3], d[EventSchedBeforeWhyOff], le.Uint32(d[EventSchedBeforePoolOff:])}
+	c.After = SchedDecision{d[EventSchedAfterOff], d[EventSchedAfterOff+1], d[EventSchedAfterOff+2],
+		d[EventSchedAfterOff+3], d[EventSchedAfterWhyOff], le.Uint32(d[EventSchedAfterPoolOff:])}
+	c.HeldS = le.Uint32(d[EventSchedHeldSOff:])
+	c.CandTotal = le.Uint16(d[EventSchedCandTotalOff:])
+	c.CandWritten = d[EventSchedCandWrittenOff]
+	c.View = eventField(e, EventViewOff, EventNameSize)
+	c.Pool = eventField(e, EventSchedPoolNameOff, EventNameSize)
+	c.PoolRule = eventField(e, EventSchedPoolRuleName, EventNameSize)
+	c.MemberRule = eventField(e, EventSchedMemberRuleName, EventNameSize)
+	if s := eventField(e, EventSchedCandsOff, EventSchedCandsSize); s != "" {
+		c.Candidates = strings.Split(s, ", ")
+	}
+	return c, true
+}
+
+// WireToText turns an uncompressed lower-case wire name into dotted text
+// without the final dot ("" for the root or a damaged name).
+func WireToText(w []byte) string {
+	var sb strings.Builder
+	for i := 0; i < len(w); {
+		l := int(w[i])
+		if l == 0 || i+1+l > len(w) {
+			break
+		}
+		if sb.Len() > 0 {
+			sb.WriteByte('.')
+		}
+		sb.Write(w[i+1 : i+1+l])
+		i += 1 + l
+	}
+	return sb.String()
+}
+
+// SchedKeySubnet is the client network of a type 9 key (04 8.3): the
+// address scheduling used (the ECS address when it was used, else the
+// packet source) masked to min(ecsPrefix, /24 for IPv4, /56 for IPv6);
+// ecsPrefix < 0 means the query had no ECS (or it was not used). It does
+// not depend on the security module's online aggregation prefixes.
+func SchedKeySubnet(addr netip.Addr, ecsPrefix int) netip.Prefix {
+	addr = addr.Unmap()
+	limit := 56
+	if addr.Is4() {
+		limit = 24
+	}
+	if ecsPrefix >= 0 && ecsPrefix < limit {
+		limit = ecsPrefix
+	}
+	p, err := addr.Prefix(limit)
+	if err != nil {
+		return netip.Prefix{}
+	}
+	return p
+}
