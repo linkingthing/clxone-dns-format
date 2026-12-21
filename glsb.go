@@ -1021,20 +1021,22 @@ func BuildGlsb(s *GlsbSnapshot, version uint64, producer string, geoVersion uint
 		SoaExpire: g.SoaExpire, SoaMinimum: g.SoaMinimum, HealthLayoutGen: g.HealthLayoutGen,
 		PreferEcs: b2u(g.PreferEcs), TrustEcsOnly: b2u(g.TrustEcsOnly)}
 
-	enc := func(v any) []byte {
-		var b bytes.Buffer
-		binary.Write(&b, binary.LittleEndian, v)
-		return b.Bytes()
-	}
 	b := New(FileGlsbSnapshot, GlsbFormatMajor, GlsbFormatMinor, version, producer)
 	if geoVersion != 0 {
 		b.Dep(FileGeo, geoVersion)
 	}
-	b.AddScalar(GlsbSectionGlobal, enc(&global))
+	// Sections are encoded straight into the file buffer (Builder fill): no
+	// intermediate slice and no second copy.
+	addFill := func(id, flags, stride, count uint32, v any) {
+		b.AddSectionFill(id, flags, stride, count, binary.Size(v), func(dst []byte) error {
+			return binary.Write(bytes.NewBuffer(dst[:0]), binary.LittleEndian, v)
+		})
+	}
+	addFill(GlsbSectionGlobal, SectionRequired, 0, 0, &global)
 	b.AddScalar(GlsbSectionStrings, e.strs.buf)
 	b.AddScalar(GlsbSectionBlob, e.blob.buf)
 	arr := func(id uint32, stride int, n int, v any) {
-		b.AddSection(id, SectionRequired, uint32(stride), uint32(n), enc(v))
+		addFill(id, SectionRequired, uint32(stride), uint32(n), v)
 	}
 	arr(GlsbSectionNameIndex, SizeGlsbNameSlot, len(tab), tab)
 	arr(GlsbSectionNameTypes, 4, len(types), types)
@@ -1051,15 +1053,15 @@ func BuildGlsb(s *GlsbSnapshot, version uint64, producer string, geoVersion uint
 	arr(GlsbSectionTopoConds, SizeGlsbTopoCond, len(e.conds), e.conds)
 	arr(GlsbSectionNets, SizeGlsbNet, len(e.nets), e.nets)
 	arr(GlsbSectionIDs, 4, len(e.ids), e.ids)
-	b.AddSection(GlsbSectionViews, 0, SizeGlsbView, uint32(len(views)), enc(views))
+	addFill(GlsbSectionViews, 0, SizeGlsbView, uint32(len(views)), views)
 	if !s.NoTopoIndex && len(groups) > 0 {
 		ti := buildTopoIndex(s.Global.NameHashSeed, groups, rules, e, doms, pools, svcs, recs, s.TopoDstMaxWords)
-		b.AddSection(GlsbSectionTopoIdxGroups, 0, SizeGlsbTopoIdxGroup, uint32(len(ti.groups)), enc(ti.groups))
-		b.AddSection(GlsbSectionTopoIdxKeys, 0, SizeGlsbTopoKey, uint32(len(ti.keys)), enc(ti.keys))
-		b.AddSection(GlsbSectionTopoIdxRules, 0, 4, uint32(len(ti.rules)), enc(ti.rules))
-		b.AddSection(GlsbSectionTopoRuleClass, 0, 4, uint32(len(ti.class)), enc(ti.class))
-		b.AddSection(GlsbSectionTopoDstUses, 0, SizeGlsbTopoDstUse, uint32(len(ti.uses)), enc(ti.uses))
-		b.AddSection(GlsbSectionTopoDstBits, 0, 8, uint32(len(ti.bits)), enc(ti.bits))
+		addFill(GlsbSectionTopoIdxGroups, 0, SizeGlsbTopoIdxGroup, uint32(len(ti.groups)), ti.groups)
+		addFill(GlsbSectionTopoIdxKeys, 0, SizeGlsbTopoKey, uint32(len(ti.keys)), ti.keys)
+		addFill(GlsbSectionTopoIdxRules, 0, 4, uint32(len(ti.rules)), ti.rules)
+		addFill(GlsbSectionTopoRuleClass, 0, 4, uint32(len(ti.class)), ti.class)
+		addFill(GlsbSectionTopoDstUses, 0, SizeGlsbTopoDstUse, uint32(len(ti.uses)), ti.uses)
+		addFill(GlsbSectionTopoDstBits, 0, 8, uint32(len(ti.bits)), ti.bits)
 	}
 	data, err := b.Build()
 	return data, warn, err

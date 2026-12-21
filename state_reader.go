@@ -153,21 +153,43 @@ func (s *StateFile) Slots(id uint32) uint32 { return s.sections[id].Count }
 func (s *StateFile) u32(off uint64) *uint32 { return (*uint32)(unsafe.Pointer(&s.mem[off])) }
 func (s *StateFile) u64(off uint64) *uint64 { return (*uint64)(unsafe.Pointer(&s.mem[off])) }
 
-// copySeq copies size bytes at off whose first word is a u32 seqlock.
-func (s *StateFile) copySeq(off uint64, size int, out any) error {
+// stateBufPool reuses the scratch buffers of copySeq callers.
+var stateBufPool = sync.Pool{New: func() any {
+	b := make([]byte, SizeSTTunZone)
+	return &b
+}}
+
+// copySeqBuf copies len(buf) bytes at off, whose first word is a u32
+// seqlock, into buf; it succeeds only when the counter is even and unchanged.
+func (s *StateFile) copySeqBuf(off uint64, buf []byte) error {
 	seq := s.u32(off)
-	buf := make([]byte, size)
 	for i := 0; i <= s.ReadRetry; i++ {
 		s1 := atomic.LoadUint32(seq)
 		if s1&1 != 0 {
 			continue
 		}
-		copy(buf, s.mem[off:off+uint64(size)])
+		copy(buf, s.mem[off:off+uint64(len(buf))])
 		if atomic.LoadUint32(seq) == s1 {
-			return binary.Read(bytes.NewReader(buf), binary.LittleEndian, out)
+			return nil
 		}
 	}
 	return ErrBusy
+}
+
+// copySeq copies size bytes at off under the seqlock into out (binary.Read
+// layout), reusing a scratch buffer.
+func (s *StateFile) copySeq(off uint64, size int, out any) error {
+	bp := stateBufPool.Get().(*[]byte)
+	if cap(*bp) < size {
+		*bp = make([]byte, size)
+	}
+	b := (*bp)[:size]
+	err := s.copySeqBuf(off, b)
+	if err == nil {
+		err = binary.Read(bytes.NewReader(b), binary.LittleEndian, out)
+	}
+	stateBufPool.Put(bp)
+	return err
 }
 
 func (s *StateFile) entry(id uint32, i uint32, size int, out any) error {
@@ -250,8 +272,52 @@ func (s *StateFile) ViewRec(i uint32) (v STViewRec, ok bool) {
 }
 
 func (s *StateFile) Online(i uint32) (STOnline, error) {
-	var v STOnline
-	return v, s.entry(STSectionOnline, i, SizeSTOnline, &v)
+	sec := s.sections[STSectionOnline]
+	if i >= sec.Count {
+		return STOnline{}, fmt.Errorf("slot %d out of range (%d)", i, sec.Count)
+	}
+	var buf [SizeSTOnline]byte
+	if err := s.copySeqBuf(sec.Off+uint64(i)*uint64(sec.Stride), buf[:]); err != nil {
+		return STOnline{}, err
+	}
+	return decodeOnline(buf[:]), nil
+}
+
+// decodeOnline reads a copied ONLINE slot by offset (04_state_file.md 4).
+func decodeOnline(b []byte) (o STOnline) {
+	le := binary.LittleEndian
+	o.Seq = le.Uint32(b[0:])
+	o.Flags = le.Uint32(b[4:])
+	copy(o.Addr[:], b[8:24])
+	o.Family, o.PrefixLen, o.BanMode, o.BanReason = b[24], b[25], b[26], b[27]
+	o.QosLimit = le.Uint32(b[28:])
+	o.BanUntilMs = le.Uint64(b[32:])
+	o.FirstSeenMs = le.Uint64(b[40:])
+	o.LastSeenMs = le.Uint64(b[48:])
+	o.Parent = le.Uint32(b[56:])
+	o.Children = le.Uint32(b[60:])
+	for k := range o.Region {
+		o.Region[k] = le.Uint32(b[64+4*k:])
+	}
+	o.ISP = le.Uint32(b[80:])
+	o.ASN = le.Uint32(b[84:])
+	o.CurConcurrency = int64(le.Uint64(b[88:]))
+	o.TotalQueries = le.Uint64(b[96:])
+	o.AuthAnswers = le.Uint64(b[104:])
+	o.ErrResponses = le.Uint64(b[112:])
+	o.DeniedQueries = le.Uint64(b[120:])
+	o.DenyReasons = le.Uint32(b[128:])
+	o.Violations = le.Uint32(b[132:])
+	o.WindowStartMs = le.Uint64(b[136:])
+	o.WinRequests = le.Uint32(b[144:])
+	o.WinUntrust = le.Uint32(b[148:])
+	o.WinAbnormalType = le.Uint32(b[152:])
+	o.WinRD0 = le.Uint32(b[156:])
+	o.WinServfail = le.Uint32(b[160:])
+	o.WinLowTTL = le.Uint32(b[164:])
+	o.Day = le.Uint32(b[184:])
+	o.DayQueries = le.Uint32(b[188:])
+	return o
 }
 
 func (s *StateFile) Domain(i uint32) (STDomain, error) {
@@ -282,12 +348,15 @@ func (s *StateFile) TunZone(i uint32) (STTunZone, error) {
 // EachOnline calls fn for every in-use ONLINE entry; entries that cannot be
 // read consistently are skipped and counted in the return value.
 func (s *StateFile) EachOnline(fn func(slot uint32, o *STOnline)) (skipped int) {
-	for i := uint32(0); i < s.Slots(STSectionOnline); i++ {
-		o, err := s.Online(i)
-		if err != nil {
+	sec := s.sections[STSectionOnline]
+	var buf [SizeSTOnline]byte
+	var o STOnline
+	for i := uint32(0); i < sec.Count; i++ {
+		if err := s.copySeqBuf(sec.Off+uint64(i)*uint64(sec.Stride), buf[:]); err != nil {
 			skipped++
 			continue
 		}
+		o = decodeOnline(buf[:])
 		if o.Flags&STFlagInUse != 0 {
 			fn(i, &o)
 		}
@@ -396,7 +465,23 @@ type EventReader struct {
 	s    *StateFile
 	id   uint32
 	next uint64
+	buf  []byte
 	Lost uint64
+}
+
+// decodeEvent reads a copied event slot by offset.
+func decodeEvent(b []byte) (ev STEvent) {
+	le := binary.LittleEndian
+	ev.Seq = le.Uint64(b[0:])
+	ev.TimeMs = le.Uint64(b[8:])
+	ev.Type = le.Uint16(b[16:])
+	ev.Len = le.Uint16(b[18:])
+	ev.Family = b[20]
+	copy(ev.Client[:], b[24:40])
+	ev.DomainID = le.Uint32(b[40:])
+	ev.RuleID = le.Uint32(b[44:])
+	copy(ev.Data[:], b[48:SizeSTEvent])
+	return ev
 }
 
 // NewEventReader starts after the current head (events already written are
@@ -435,12 +520,14 @@ func (r *EventReader) Next() (ev STEvent, ok bool) {
 		s1 := atomic.LoadUint64(seq)
 		switch {
 		case s1 == r.next:
-			buf := make([]byte, SizeSTEvent)
-			copy(buf, r.s.mem[off:off+SizeSTEvent])
+			if r.buf == nil {
+				r.buf = make([]byte, SizeSTEvent)
+			}
+			copy(r.buf, r.s.mem[off:off+SizeSTEvent])
 			if atomic.LoadUint64(seq) != s1 {
 				continue // overwritten while copying: s1 moved, loop again
 			}
-			binary.Read(bytes.NewReader(buf), binary.LittleEndian, &ev)
+			ev = decodeEvent(r.buf)
 			r.next++
 			return ev, true
 		case s1 < r.next || s1 == ^uint64(0):

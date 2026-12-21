@@ -28,8 +28,17 @@ type builderSection struct {
 	id     uint32
 	flags  uint32
 	data   []byte
+	size   int
+	fill   func([]byte) error
 	stride uint32
 	count  uint32
+}
+
+func (s *builderSection) sizeBytes() int {
+	if s.fill != nil {
+		return s.size
+	}
+	return len(s.data)
 }
 
 // New starts a builder. major/minor are the format version to write; version
@@ -60,6 +69,16 @@ func (b *Builder) AddSection(id uint32, flags uint32, stride, count uint32, data
 	return b
 }
 
+// AddSectionFill appends a section of size bytes whose content is written
+// into the file during Build by fill; the section is never held as a
+// separate copy. fill receives exactly size bytes, zeroed by Build.
+func (b *Builder) AddSectionFill(id uint32, flags uint32, stride, count uint32, size int, fill func([]byte) error) *Builder {
+	b.sections = append(b.sections, builderSection{
+		id: id, flags: flags, fill: fill, size: size, stride: stride, count: count,
+	})
+	return b
+}
+
 // AddScalar is AddSection for a non-array section.
 func (b *Builder) AddScalar(id uint32, data []byte) *Builder {
 	return b.AddSection(id, SectionRequired, 0, 0, data)
@@ -82,7 +101,7 @@ func (b *Builder) Build() ([]byte, error) {
 			return nil, fmt.Errorf("duplicate section id %d", s.id)
 		}
 		ids[s.id] = struct{}{}
-		if uint64(s.stride)*uint64(s.count) > uint64(len(s.data)) {
+		if s.sizeBytes() < 0 || uint64(s.stride)*uint64(s.count) > uint64(s.sizeBytes()) {
 			return nil, fmt.Errorf("section %d: stride*count > data length", s.id)
 		}
 	}
@@ -94,17 +113,23 @@ func (b *Builder) Build() ([]byte, error) {
 	total := dataStart
 	for i, s := range b.sections {
 		offs[i] = total
-		total = align64(total + uint64(len(s.data)))
+		total = align64(total + uint64(s.sizeBytes()))
 	}
 
 	out := make([]byte, total)
 	for i, s := range b.sections {
+		if s.fill != nil {
+			if err := s.fill(out[offs[i] : offs[i]+uint64(s.size)]); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		copy(out[offs[i]:], s.data)
 	}
 
 	// Section table.
 	for i, s := range b.sections {
-		sec := Section{ID: s.id, Flags: s.flags, Off: offs[i], Size: uint64(len(s.data)), Stride: s.stride, Count: s.count}
+		sec := Section{ID: s.id, Flags: s.flags, Off: offs[i], Size: uint64(s.sizeBytes()), Stride: s.stride, Count: s.count}
 		copy(out[uint64(tableOff)+uint64(i)*SectionSize:], marshalSection(sec))
 	}
 

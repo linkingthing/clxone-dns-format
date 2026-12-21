@@ -115,3 +115,36 @@ func TestCRC32CKnownValue(t *testing.T) {
 		t.Fatalf("crc32c = %#x", got)
 	}
 }
+
+// P1-2: Builder fill sections are written directly into the file buffer; the
+// size comes from the declared size, not from a data slice.
+func TestBuilderFillSection(t *testing.T) {
+	data, err := New(FileSecParams, 1, 0, 1, "x").
+		Dep(FileGeo, 2).
+		AddScalar(SecSectionGlobal, make([]byte, 64)).
+		AddSectionFill(SecSectionExemptNets, SectionRequired, 24, 2, 48, func(d []byte) error {
+			copy(d, []byte("filled"))
+			return nil
+		}).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := Parse(data, func(m uint16) bool { return m == 1 })
+	if err != nil {
+		t.Fatal(err)
+	}
+	sec, meta, err := f.ReadSection(SecSectionExemptNets)
+	if err != nil || meta.Size != 48 || meta.Stride != 24 || meta.Count != 2 ||
+		string(sec[:6]) != "filled" || sec[6] != 0 {
+		t.Fatalf("fill section: %v %+v %q", err, meta, sec[:8])
+	}
+	if _, err := New(FileSecParams, 1, 0, 1, "x").
+		AddSectionFill(1, 0, 8, 2, 8, func([]byte) error { return nil }).Build(); err == nil {
+		t.Error("fill stride*count > size accepted")
+	}
+	if _, err := New(FileSecParams, 1, 0, 1, "x").
+		AddSectionFill(1, 0, 0, 0, 8, func([]byte) error { return errors.New("fill failed") }).Build(); err == nil ||
+		err.Error() != "fill failed" {
+		t.Errorf("fill error: %v", err)
+	}
+}

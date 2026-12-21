@@ -1,7 +1,6 @@
 package format
 
 import (
-	"bytes"
 	"encoding/binary"
 	"fmt"
 	"net/netip"
@@ -106,33 +105,30 @@ func addrU128(a netip.Addr) u128 {
 	return u128{binary.BigEndian.Uint64(b[:8]), binary.BigEndian.Uint64(b[8:])}
 }
 
-// prefixRange returns the first and last address of a masked prefix.
-func prefixRange(p netip.Prefix) (u128, u128) {
-	start := addrU128(p.Addr())
-	bits := 32
-	if p.Addr().Is6() {
-		bits = 128
-	}
-	host := bits - p.Bits()
+// maskEnd returns the last address of the prefix that starts at start with
+// the given length in a width-bit address space.
+func maskEnd(start u128, bits, width int) u128 {
+	host := width - bits
 	end := start
 	switch {
 	case host == 0:
 	case host >= 64:
 		end.lo = ^uint64(0)
-		end.hi |= (uint64(1) << (host - 64)) - 1
 		if host == 128 {
 			end.hi = ^uint64(0)
+		} else {
+			end.hi |= (uint64(1) << (host - 64)) - 1
 		}
 	default:
 		end.lo |= (uint64(1) << host) - 1
 	}
-	return start, end
+	return end
 }
 
 type geoNet struct {
 	start, end u128
-	bits       int
 	value      uint32
+	bits       uint8
 }
 
 type geoRange struct {
@@ -151,8 +147,8 @@ func flatten(nets []geoNet, max u128) []geoRange {
 		}
 		return nets[i].bits < nets[j].bits
 	})
-	var out []geoRange
-	var stack []geoNet
+	out := make([]geoRange, 0, len(nets))
+	stack := make([]geoNet, 0, 16)
 	var pos u128
 	done := false // pos went past the last address
 	emit := func(lo, hi u128, v uint32) {
@@ -212,50 +208,116 @@ func (a owner) beats(b owner) bool {
 	return a.key < b.key
 }
 
-// collect parses the networks of every owner, resolves blocks claimed by
-// several owners, and returns the IPv4 and IPv6 blocks.
-func collect(kind string, items []struct {
+type geoItem struct {
 	o    owner
 	nets []string
-}, warn *[]string) (v4, v6 []geoNet) {
-	claims := map[netip.Prefix]owner{}
-	for _, it := range items {
-		for _, s := range it.nets {
-			p, err := netip.ParsePrefix(strings.TrimSpace(s))
+}
+
+// geoClaim is one parsed network before conflicts are resolved; key is the
+// masked network address (uint32 for IPv4, u128 for IPv6), item the index of
+// its owner in the items slice.
+type geoClaim[T comparable] struct {
+	key  T
+	bits uint8
+	item uint32
+}
+
+// resolveClaims sorts the claims of one address family, resolves the blocks
+// claimed by several owners (07_geo.md 5.4), and returns one block per
+// distinct network.
+func resolveClaims[T comparable](kind string, claims []geoClaim[T], items []geoItem,
+	lessKey func(a, b T) bool, fmtKey func(key T, bits uint8) string,
+	mkNet func(key T, bits uint8, value uint32) geoNet, warn *[]string) []geoNet {
+	sort.SliceStable(claims, func(i, j int) bool {
+		if claims[i].key != claims[j].key {
+			return lessKey(claims[i].key, claims[j].key)
+		}
+		return claims[i].bits < claims[j].bits
+	})
+	nets := make([]geoNet, 0, len(claims))
+	for i := 0; i < len(claims); {
+		j := i + 1
+		for j < len(claims) && claims[j].key == claims[i].key && claims[j].bits == claims[i].bits {
+			j++
+		}
+		cur := items[claims[i].item].o
+		for k := i + 1; k < j; k++ {
+			next := items[claims[k].item].o
+			if next.value != cur.value {
+				win, lose := cur, next
+				if next.beats(cur) {
+					win, lose = next, cur
+				}
+				*warn = append(*warn, fmt.Sprintf("%s: %s claimed by %s and %s, keeping %s", kind,
+					fmtKey(claims[i].key, claims[i].bits), win.key, lose.key, win.key))
+				cur = win
+				continue
+			}
+			cur = next
+		}
+		nets = append(nets, mkNet(claims[i].key, claims[i].bits, cur.value))
+		i = j
+	}
+	return nets
+}
+
+// collect parses the networks of every owner, resolves blocks claimed by
+// several owners, and returns the IPv4 and IPv6 blocks.
+func collect(kind string, items []geoItem, warn *[]string) (v4, v6 []geoNet) {
+	var c4 []geoClaim[uint32]
+	var c6 []geoClaim[u128]
+	for it := range items {
+		o := items[it].o
+		for _, raw := range items[it].nets {
+			str := strings.TrimSpace(raw)
+			p, err := netip.ParsePrefix(str)
 			if err != nil {
-				a, aerr := netip.ParseAddr(strings.TrimSpace(s))
+				a, aerr := netip.ParseAddr(str)
 				if aerr != nil {
-					*warn = append(*warn, fmt.Sprintf("%s %s: bad network %q, skipped", kind, it.o.key, s))
+					*warn = append(*warn, fmt.Sprintf("%s %s: bad network %q, skipped", kind, o.key, raw))
 					continue
 				}
 				p = netip.PrefixFrom(a, a.BitLen())
 			}
 			p = p.Masked()
 			if p.Addr().Is4In6() {
-				*warn = append(*warn, fmt.Sprintf("%s %s: IPv4-mapped network %s, skipped (use the IPv4 form)", kind, it.o.key, s))
+				*warn = append(*warn, fmt.Sprintf("%s %s: IPv4-mapped network %s, skipped (use the IPv4 form)", kind, o.key, raw))
 				continue
 			}
-			if old, ok := claims[p]; ok && old.value != it.o.value {
-				win, lose := old, it.o
-				if it.o.beats(old) {
-					win, lose = it.o, old
-				}
-				*warn = append(*warn, fmt.Sprintf("%s: %s claimed by %s and %s, keeping %s", kind, p, win.key, lose.key, win.key))
-				claims[p] = win
-				continue
+			if p.Addr().Is4() {
+				b := p.Addr().As4()
+				c4 = append(c4, geoClaim[uint32]{binary.BigEndian.Uint32(b[:]), uint8(p.Bits()), uint32(it)})
+			} else {
+				b := p.Addr().As16()
+				c6 = append(c6, geoClaim[u128]{u128{binary.BigEndian.Uint64(b[:8]), binary.BigEndian.Uint64(b[8:])},
+					uint8(p.Bits()), uint32(it)})
 			}
-			claims[p] = it.o
 		}
 	}
-	for p, o := range claims {
-		s, e := prefixRange(p)
-		n := geoNet{start: s, end: e, bits: p.Bits(), value: o.value}
-		if p.Addr().Is4() {
-			v4 = append(v4, n)
-		} else {
-			v6 = append(v6, n)
+	v4 = resolveClaims(kind, c4, items, func(a, b uint32) bool { return a < b },
+		func(key uint32, bits uint8) string {
+			return netip.PrefixFrom(netip.AddrFrom4([4]byte{byte(key >> 24), byte(key >> 16), byte(key >> 8), byte(key)}),
+				int(bits)).String()
+		},
+		func(key uint32, bits uint8, value uint32) geoNet {
+			start := u128{0, uint64(key)}
+			return geoNet{start: start, end: maskEnd(start, int(bits), 32), value: value, bits: bits}
+		}, warn)
+	v6 = resolveClaims(kind, c6, items, func(a, b u128) bool {
+		if a.hi != b.hi {
+			return a.hi < b.hi
 		}
-	}
+		return a.lo < b.lo
+	}, func(key u128, bits uint8) string {
+		return netip.PrefixFrom(netip.AddrFrom16([16]byte{
+			byte(key.hi >> 56), byte(key.hi >> 48), byte(key.hi >> 40), byte(key.hi >> 32),
+			byte(key.hi >> 24), byte(key.hi >> 16), byte(key.hi >> 8), byte(key.hi),
+			byte(key.lo >> 56), byte(key.lo >> 48), byte(key.lo >> 40), byte(key.lo >> 32),
+			byte(key.lo >> 24), byte(key.lo >> 16), byte(key.lo >> 8), byte(key.lo),
+		}), int(bits)).String()
+	}, func(key u128, bits uint8, value uint32) geoNet {
+		return geoNet{start: key, end: maskEnd(key, int(bits), 128), value: value, bits: bits}
+	}, warn)
 	return v4, v6
 }
 
@@ -264,26 +326,40 @@ var (
 	maxV6 = u128{^uint64(0), ^uint64(0)}
 )
 
-func encode4(rs []geoRange) []byte {
-	var b bytes.Buffer
-	for _, r := range rs {
-		binary.Write(&b, binary.LittleEndian, &GeoRange4{Lo: uint32(r.lo.lo), Hi: uint32(r.hi.lo), Value: r.value})
+func encode4Into(out []byte, rs []geoRange) {
+	le := binary.LittleEndian
+	for i, r := range rs {
+		b := out[i*SizeGeoRange4:]
+		le.PutUint32(b, uint32(r.lo.lo))
+		le.PutUint32(b[4:], uint32(r.hi.lo))
+		le.PutUint32(b[8:], r.value)
+		le.PutUint32(b[12:], 0)
 	}
-	return b.Bytes()
+}
+
+func encode4(rs []geoRange) []byte {
+	out := make([]byte, len(rs)*SizeGeoRange4)
+	encode4Into(out, rs)
+	return out
+}
+
+func encode6Into(out []byte, rs []geoRange) {
+	be, le := binary.BigEndian, binary.LittleEndian
+	for i, r := range rs {
+		b := out[i*SizeGeoRange6:]
+		be.PutUint64(b, r.lo.hi)
+		be.PutUint64(b[8:], r.lo.lo)
+		be.PutUint64(b[16:], r.hi.hi)
+		be.PutUint64(b[24:], r.hi.lo)
+		le.PutUint32(b[32:], r.value)
+		le.PutUint32(b[36:], 0)
+	}
 }
 
 func encode6(rs []geoRange) []byte {
-	var b bytes.Buffer
-	for _, r := range rs {
-		var rec GeoRange6
-		binary.BigEndian.PutUint64(rec.Lo[:8], r.lo.hi)
-		binary.BigEndian.PutUint64(rec.Lo[8:], r.lo.lo)
-		binary.BigEndian.PutUint64(rec.Hi[:8], r.hi.hi)
-		binary.BigEndian.PutUint64(rec.Hi[8:], r.hi.lo)
-		rec.Value = r.value
-		binary.Write(&b, binary.LittleEndian, &rec)
-	}
-	return b.Bytes()
+	out := make([]byte, len(rs)*SizeGeoRange6)
+	encode6Into(out, rs)
+	return out
 }
 
 // GeoIndex is the address library flattened into non-overlapping ranges
@@ -306,10 +382,7 @@ func NewGeoIndex(regions []GeoRegion, isps []GeoISP) *GeoIndex {
 	sort.SliceStable(rs, func(i, j int) bool { return rs[i].Path < rs[j].Path })
 	index := map[string]uint32{}
 	g.recs = []GeoRegionRec{{}}
-	var items []struct {
-		o    owner
-		nets []string
-	}
+	var items []geoItem
 	for i := range rs {
 		r := &rs[i]
 		if r.depth() == 0 {
@@ -322,10 +395,7 @@ func NewGeoIndex(regions []GeoRegion, isps []GeoISP) *GeoIndex {
 			index[r.Path] = idx
 			g.recs = append(g.recs, GeoRegionRec{ID: r.IDs})
 		}
-		items = append(items, struct {
-			o    owner
-			nets []string
-		}{owner{idx, r.depth(), r.Path}, r.Networks})
+		items = append(items, geoItem{owner{idx, r.depth(), r.Path}, r.Networks})
 	}
 	r4, r6 := collect("region", items, &g.Warnings)
 
@@ -335,10 +405,7 @@ func NewGeoIndex(regions []GeoRegion, isps []GeoISP) *GeoIndex {
 			g.Warnings = append(g.Warnings, fmt.Sprintf("isp %q has no stable id, skipped", p.Code))
 			continue
 		}
-		items = append(items, struct {
-			o    owner
-			nets []string
-		}{owner{p.ID, 0, p.Code}, p.Networks})
+		items = append(items, geoItem{owner{p.ID, 0, p.Code}, p.Networks})
 	}
 	i4, i6 := collect("isp", items, &g.Warnings)
 
@@ -380,21 +447,37 @@ func BuildGeo(regions []GeoRegion, isps []GeoISP, digest, version uint64, produc
 	return data, g.Warnings, err
 }
 
-// Build writes the index as geo.snap.
+// Build writes the index as geo.snap. Sections are encoded straight into
+// the file buffer (Builder fill), so the large range tables are not copied.
 func (g *GeoIndex) Build(digest, version uint64, producer string) ([]byte, error) {
 	recs, v4r, v6r, v4i, v6i := g.recs, g.v4r, g.v6r, g.v4i, g.v6i
-	var regBuf, infoBuf bytes.Buffer
-	binary.Write(&regBuf, binary.LittleEndian, recs)
-	binary.Write(&infoBuf, binary.LittleEndian, &GeoInfo{
-		RegionCount: uint32(len(recs)), V4RegionCount: uint32(len(v4r)), V6RegionCount: uint32(len(v6r)),
-		V4ISPCount: uint32(len(v4i)), V6ISPCount: uint32(len(v6i)), SourceDigest: digest,
-	})
+	infoBuf := make([]byte, SizeGeoInfo)
+	le := binary.LittleEndian
+	le.PutUint32(infoBuf[0:], uint32(len(recs)))
+	le.PutUint32(infoBuf[4:], uint32(len(v4r)))
+	le.PutUint32(infoBuf[8:], uint32(len(v6r)))
+	le.PutUint32(infoBuf[12:], uint32(len(v4i)))
+	le.PutUint32(infoBuf[16:], uint32(len(v6i)))
+	le.PutUint64(infoBuf[24:], digest)
 	b := New(FileGeo, 1, 0, version, producer)
-	b.AddScalar(GeoSectionInfo, infoBuf.Bytes())
-	b.AddSection(GeoSectionRegions, SectionRequired, SizeGeoRegion, uint32(len(recs)), regBuf.Bytes())
-	b.AddSection(GeoSectionV4Region, SectionRequired, SizeGeoRange4, uint32(len(v4r)), encode4(v4r))
-	b.AddSection(GeoSectionV6Region, SectionRequired, SizeGeoRange6, uint32(len(v6r)), encode6(v6r))
-	b.AddSection(GeoSectionV4ISP, SectionRequired, SizeGeoRange4, uint32(len(v4i)), encode4(v4i))
-	b.AddSection(GeoSectionV6ISP, SectionRequired, SizeGeoRange6, uint32(len(v6i)), encode6(v6i))
+	b.AddScalar(GeoSectionInfo, infoBuf)
+	b.AddSectionFill(GeoSectionRegions, SectionRequired, SizeGeoRegion, uint32(len(recs)), len(recs)*SizeGeoRegion,
+		func(d []byte) error {
+			for i, r := range recs {
+				o := i * SizeGeoRegion
+				for k := range r.ID {
+					le.PutUint32(d[o+4*k:], r.ID[k])
+				}
+			}
+			return nil
+		})
+	b.AddSectionFill(GeoSectionV4Region, SectionRequired, SizeGeoRange4, uint32(len(v4r)), len(v4r)*SizeGeoRange4,
+		func(d []byte) error { encode4Into(d, v4r); return nil })
+	b.AddSectionFill(GeoSectionV6Region, SectionRequired, SizeGeoRange6, uint32(len(v6r)), len(v6r)*SizeGeoRange6,
+		func(d []byte) error { encode6Into(d, v6r); return nil })
+	b.AddSectionFill(GeoSectionV4ISP, SectionRequired, SizeGeoRange4, uint32(len(v4i)), len(v4i)*SizeGeoRange4,
+		func(d []byte) error { encode4Into(d, v4i); return nil })
+	b.AddSectionFill(GeoSectionV6ISP, SectionRequired, SizeGeoRange6, uint32(len(v6i)), len(v6i)*SizeGeoRange6,
+		func(d []byte) error { encode6Into(d, v6i); return nil })
 	return b.Build()
 }

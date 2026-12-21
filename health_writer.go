@@ -21,6 +21,7 @@ type HealthWriter struct {
 	MemberSlots uint32
 	PoolSlots   uint32
 	LayoutGen   uint64
+	retryMax    uint32
 }
 
 // OpenHealthWriter maps path read-write after validating it.
@@ -69,8 +70,12 @@ func newHealthWriter(mem []byte) (*HealthWriter, error) {
 	if (ms.Count > 0 && ms.Stride != SizeHTMemberSlot) || (ps.Count > 0 && ps.Stride != SizeHTPoolSlot) {
 		return nil, fmt.Errorf("bad slot stride")
 	}
+	retryMax := binary.LittleEndian.Uint32(info[16:])
+	if retryMax > 64 {
+		retryMax = 64
+	}
 	return &HealthWriter{mem: mem, memberOff: ms.Off, poolOff: ps.Off, MemberSlots: ms.Count, PoolSlots: ps.Count,
-		LayoutGen: binary.LittleEndian.Uint64(info)}, nil
+		LayoutGen: binary.LittleEndian.Uint64(info), retryMax: retryMax}, nil
 }
 
 // Close unmaps the file.
@@ -115,21 +120,71 @@ func (w *HealthWriter) SetPool(i uint32, s *HTPoolSlot) error {
 	return nil
 }
 
-// Pool reads pool slot i as stored.
+// snapshot copies the slot at off, which starts with its seqlock word, the
+// way the plugin reads a slot (02_health_table.md 5.4): the copy is accepted
+// only when the counter is even and unchanged. The writer is the only one
+// changing slots (the agent's one health goroutine), so a retry loop is
+// enough.
+func (w *HealthWriter) snapshot(off uint64, buf []byte) bool {
+	seq := w.seq(off)
+	for i := uint32(0); i <= w.retryMax; i++ {
+		s1 := atomic.LoadUint32(seq)
+		if s1&1 != 0 {
+			continue
+		}
+		copy(buf, w.mem[off:off+uint64(len(buf))])
+		if atomic.LoadUint32(seq) == s1 {
+			return true
+		}
+	}
+	return false
+}
+
+// Pool reads pool slot i under its seqlock. A slot past the count, or one
+// whose counter stays odd, reads as the zero value; PoolSeq tells the two
+// apart from a real slot. The agent is the only writer (one goroutine, 6.1).
 func (w *HealthWriter) Pool(i uint32) HTPoolSlot {
-	var s HTPoolSlot
-	off := w.poolOff + uint64(i)*SizeHTPoolSlot
-	binary.Read(bytes.NewReader(w.mem[off:off+SizeHTPoolSlot]), binary.LittleEndian, &s)
+	s, _ := w.PoolSeq(i)
 	return s
 }
 
-// Member reads member slot i as stored (for tests and the agent's own
-// bookkeeping; the writer is the only one changing it, so no seqlock).
+// PoolSeq is Pool with the accept flag of the seqlock read (false: out of
+// range or still being written).
+func (w *HealthWriter) PoolSeq(i uint32) (HTPoolSlot, bool) {
+	var s HTPoolSlot
+	if i >= w.PoolSlots {
+		return s, false
+	}
+	off := w.poolOff + uint64(i)*SizeHTPoolSlot
+	var buf [SizeHTPoolSlot]byte
+	if !w.snapshot(off, buf[:]) {
+		return s, false
+	}
+	binary.Read(bytes.NewReader(buf[:]), binary.LittleEndian, &s)
+	return s, true
+}
+
+// Member reads member slot i under its seqlock (as Pool; the writer is the
+// only one changing it).
 func (w *HealthWriter) Member(i uint32) HTMemberSlot {
-	var s HTMemberSlot
-	off := w.memberOff + uint64(i)*SizeHTMemberSlot
-	binary.Read(bytes.NewReader(w.mem[off:off+SizeHTMemberSlot]), binary.LittleEndian, &s)
+	s, _ := w.MemberSeq(i)
 	return s
+}
+
+// MemberSeq is Member with the accept flag of the seqlock read (false: out
+// of range or still being written).
+func (w *HealthWriter) MemberSeq(i uint32) (HTMemberSlot, bool) {
+	var s HTMemberSlot
+	if i >= w.MemberSlots {
+		return s, false
+	}
+	off := w.memberOff + uint64(i)*SizeHTMemberSlot
+	var buf [SizeHTMemberSlot]byte
+	if !w.snapshot(off, buf[:]) {
+		return s, false
+	}
+	binary.Read(bytes.NewReader(buf[:]), binary.LittleEndian, &s)
+	return s, true
 }
 
 // msync with MS_ASYNC (value 1 on Linux and Darwin).
