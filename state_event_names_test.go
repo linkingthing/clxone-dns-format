@@ -89,28 +89,28 @@ func TestEventDomainName(t *testing.T) {
 	}
 }
 
-// state.dat 5.0 (12-17, plan 46: st_event 1152 bytes, type 9 len 1104):
-// the library reads major 5 only; a 4.x file is refused as another major
-// version.
+// state.dat 6.0 (12-21: event ring seq from 1, COUNTERS and VIEW_REC per-core
+// shards): the library reads major 6 only; a 5.x file is refused as another
+// major version.
 func TestStateMajor(t *testing.T) {
 	img := fakeStateImage(t, 5, 1)
 	if _, err := newStateFile(img); err != nil {
-		t.Fatalf("5.0: %v", err)
+		t.Fatalf("6.0: %v", err)
 	}
 	h, err := parseHeader(img, FileState, func(uint16) bool { return true })
-	if err != nil || h.FormatMajor != 5 || h.FormatMinor != StateFormatMinor || SizeSTEvent != 1152 {
+	if err != nil || h.FormatMajor != 6 || h.FormatMinor != StateFormatMinor || SizeSTEvent != 1152 {
 		t.Fatalf("header %+v %v, event %d", h, err, SizeSTEvent)
 	}
-	if StateFormatMajor != 5 {
-		t.Fatalf("StateFormatMajor = %d, want 5", StateFormatMajor)
+	if StateFormatMajor != 6 {
+		t.Fatalf("StateFormatMajor = %d, want 6", StateFormatMajor)
 	}
-	h.FormatMajor, h.FormatMinor = 4, 1
+	h.FormatMajor, h.FormatMinor = 5, 1
 	hb, err := marshalHeader(h, binary.LittleEndian.Uint32(img[52:]))
 	if err != nil {
 		t.Fatal(err)
 	}
 	copy(img, hb)
 	if _, err := newStateFile(img); !errors.Is(err, ErrFormatMajor) {
-		t.Fatalf("4.1 file: %v, want ErrFormatMajor", err)
+		t.Fatalf("5.1 file: %v, want ErrFormatMajor", err)
 	}
 }

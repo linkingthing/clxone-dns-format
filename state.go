@@ -38,20 +38,28 @@ const (
 )
 
 const (
-	SizeSTStatus     = 256
-	SizeSTOnline     = 512
-	SizeSTDomain     = 352
-	SizeSTCache      = 216
-	SizeSTGlsbStat   = 88
-	SizeSTCounters   = 7984
-	SizeSTCmd        = 256
-	SizeSTEvent      = 1152 // 5.0 (type 9 glsb_domain, 04 8.3); 896 in 2.0..4.0, 704 in 1.3, 512 before
-	SizeSTTunClient  = 88
-	SizeSTTunZone    = 1560
-	SizeSTRateStat   = 64
-	SizeSTViewRec    = 32
-	STMaxViews       = 64 // COUNTERS views and VIEW_REC rows
-	STRingHeaderSize = 64
+	SizeSTStatus   = 256
+	SizeSTOnline   = 512
+	SizeSTDomain   = 352
+	SizeSTCache    = 216
+	SizeSTGlsbStat = 88
+	// COUNTERS (04 7.3, 6.0): a shared header followed by count per-core
+	// shards of SizeSTCounterShard bytes. SizeSTCounters is one shard's
+	// section (used by tests that build a single-shard file).
+	SizeSTCountersHeader   = 4360
+	SizeSTCounterShard     = 3624
+	SizeSTCounterViewShard = 24
+	SizeSTCounters         = SizeSTCountersHeader + SizeSTCounterShard
+	SizeSTCmd              = 256
+	SizeSTEvent            = 1152 // 5.0 (type 9 glsb_domain, 04 8.3); 896 in 2.0..4.0, 704 in 1.3, 512 before
+	SizeSTTunClient        = 88
+	SizeSTTunZone          = 1560
+	SizeSTRateStat         = 64
+	SizeSTViewRec          = 32
+	SizeSTViewRecShard     = SizeSTViewRec * STMaxViews // 2048: VIEW_REC per-core shard (04 7.5, 6.0)
+	STMaxViews             = 64                         // COUNTERS views and VIEW_REC rows per shard
+	STMaxShards            = 64                         // largest COUNTERS / VIEW_REC shard count
+	STRingHeaderSize       = 64
 
 	STFlagInUse     uint32 = 1 << 0
 	STFlagTombstone uint32 = 1 << 1
@@ -103,7 +111,10 @@ func (e *STEvent) DenyMerged() uint32 {
 }
 
 // StateFormatMajor is the state.dat format major version this library
-// reads and the plugin writes (04 section 9). 5 (5.0, 12-17, plan 46):
+// reads and the plugin writes (04 section 9). 6 (6.0, 12-21): event ring
+// sequence numbers start at 1 (head = last written, 0 = never written;
+// slots are (seq-1) % count); COUNTERS and VIEW_REC are split into per-core
+// shards (04 7.3, 7.5, 8.2); 5.x files are not read. 5 (5.0, 12-17, plan 46):
 // type 9 carries the actual query name in the common qname and the GLSB
 // domain's own name at 848..1104 (len 1104), via_alias is retired; st_event
 // grew from 896 to 1152 bytes; 4.x files are not read (04 8.2). 4 (4.0,
@@ -114,7 +125,7 @@ func (e *STEvent) DenyMerged() uint32 {
 // gained instance_id and degraded bit 8 is retired. 3.1 (12-07) made
 // st_online byte 27 (was padding) BanReason.
 const (
-	StateFormatMajor uint16 = 5
+	StateFormatMajor uint16 = 6
 	StateFormatMinor uint16 = 0
 )
 
@@ -453,6 +464,10 @@ type STRateStat struct {
 	_          uint64
 }
 
+// STViewCounter is one view's counters and name as Counters() returns them
+// (the sums over the COUNTERS shards of state.dat 6.0 and the name from the
+// shared header). On disk the name is in STCountersHeader and the three
+// counters are STViewCounts in each STCounterShard.
 type STViewCounter struct {
 	Name         [64]byte
 	Queries      uint64
@@ -460,8 +475,42 @@ type STViewCounter struct {
 	ErrResponses uint64
 }
 
+// STViewName is one registered view name in the COUNTERS shared header.
+type STViewName struct {
+	Name [64]byte
+}
+
+// STViewCounts are one view's hot counters in one COUNTERS shard.
+type STViewCounts struct {
+	Queries      uint64
+	Denied       uint64
+	ErrResponses uint64
+}
+
+// STCountersHeader is the shared start of section 6 COUNTERS (04 7.3,
+// state.dat 6.0): view_count, the internal error counters and the view names,
+// common to all shards.
+type STCountersHeader struct {
+	ViewCount uint32
+	_         uint32
+	Internal  [32]uint64
+	Views     [STMaxViews]STViewName
+}
+
+// STCounterShard is one per-core shard of section 6: the hot counters only.
+type STCounterShard struct {
+	TotalQueries uint64
+	Denied       uint64
+	ErrResponses uint64
+	NewV4        uint64
+	NewV6        uint64
+	ByQtype      [256]uint64
+	Views        [STMaxViews]STViewCounts
+}
+
 // STViewRec is one VIEW_REC row (04_state_file.md 7.5): the recursion
-// scheduling counters of the COUNTERS view with the same index.
+// scheduling counters of the COUNTERS view with the same index, summed over
+// the VIEW_REC shards by StateFile.ViewRec.
 type STViewRec struct {
 	Handled       uint64
 	Rewritten     uint64
@@ -469,6 +518,14 @@ type STViewRec struct {
 	OutsideWindow uint64
 }
 
+// STViewRecShard is one per-core shard of section 12 VIEW_REC (6.0): one
+// row per COUNTERS view index, same order as the shared view names.
+type STViewRecShard struct {
+	Rows [STMaxViews]STViewRec
+}
+
+// STCounters is what StateFile.Counters returns: the COUNTERS header and
+// the sums of every shard's counters. The sum is not a snapshot (04 7.3).
 type STCounters struct {
 	TotalQueries uint64
 	Denied       uint64

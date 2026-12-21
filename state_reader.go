@@ -97,7 +97,7 @@ func newStateFile(mem []byte) (*StateFile, error) {
 		stride uint32
 		size   int
 	}{
-		{STSectionStatus, 0, SizeSTStatus}, {STSectionCounters, 0, SizeSTCounters},
+		{STSectionStatus, 0, SizeSTStatus},
 		{STSectionOnline, SizeSTOnline, 0}, {STSectionDomains, SizeSTDomain, 0}, {STSectionCache, SizeSTCache, 0},
 		{STSectionGlsbStats, SizeSTGlsbStat, 0}, {STSectionCmdRing, SizeSTCmd, 0}, {STSectionEventRing, SizeSTEvent, 0},
 		{STSectionTunnelClients, SizeSTTunClient, 0}, {STSectionTunnelZones, SizeSTTunZone, 0},
@@ -118,8 +118,16 @@ func newStateFile(mem []byte) (*StateFile, error) {
 		sec.Size < uint64(sec.Stride)*uint64(sec.Count)) {
 		return nil, fmt.Errorf("section %d: stride %d count %d", STSectionRateStats, sec.Stride, sec.Count)
 	}
-	if sec, ok := s.sections[STSectionViewRec]; ok && (sec.Stride != SizeSTViewRec || sec.Off%8 != 0 ||
-		sec.Count != STMaxViews || sec.Size < uint64(sec.Stride)*uint64(sec.Count)) {
+	csec, ok := s.sections[STSectionCounters]
+	if !ok {
+		return nil, fmt.Errorf("section %d missing", STSectionCounters)
+	}
+	if csec.Off%8 != 0 || csec.Stride != SizeSTCounterShard || !validShards(csec.Count) ||
+		csec.Size < uint64(SizeSTCountersHeader)+uint64(csec.Stride)*uint64(csec.Count) {
+		return nil, fmt.Errorf("section %d: stride %d count %d", STSectionCounters, csec.Stride, csec.Count)
+	}
+	if sec, ok := s.sections[STSectionViewRec]; ok && (sec.Stride != SizeSTViewRecShard || sec.Off%8 != 0 ||
+		sec.Count != csec.Count || sec.Size < uint64(sec.Stride)*uint64(sec.Count)) {
 		return nil, fmt.Errorf("section %d: stride %d count %d", STSectionViewRec, sec.Stride, sec.Count)
 	}
 	for _, id := range []uint32{STSectionCmdRing, STSectionEventRing, STSectionSecEventRing, STSectionSchedEventRing} {
@@ -133,6 +141,11 @@ func newStateFile(mem []byte) (*StateFile, error) {
 
 // Close unmaps the file.
 func (s *StateFile) Close() error { return syscall.Munmap(s.mem) }
+
+// validShards: a shard count is a power of two in [1, STMaxShards] (04 7.3).
+func validShards(n uint32) bool {
+	return n >= 1 && n <= STMaxShards && n&(n-1) == 0
+}
 
 // Slots returns the number of slots (or ring entries) of a section.
 func (s *StateFile) Slots(id uint32) uint32 { return s.sections[id].Count }
@@ -172,13 +185,44 @@ func (s *StateFile) Status() (STStatus, error) {
 	return v, err
 }
 
-// Counters copies COUNTERS. They are plain atomic counters without a
-// seqlock; each field is current, the set is not a snapshot.
+// Counters reads COUNTERS (04 7.3, state.dat 6.0): the shared header
+// (names, view_count, internal) and the sums of the per-core shards. They
+// are plain atomic counters without a seqlock; each field is current, the
+// sum of the shards is not a snapshot taken at one moment.
 func (s *StateFile) Counters() (STCounters, error) {
 	var v STCounters
-	off := s.sections[STSectionCounters].Off
-	err := binary.Read(bytes.NewReader(s.mem[off:off+SizeSTCounters]), binary.LittleEndian, &v)
-	return v, err
+	sec := s.sections[STSectionCounters]
+	var h STCountersHeader
+	off := sec.Off
+	if err := binary.Read(bytes.NewReader(s.mem[off:off+SizeSTCountersHeader]), binary.LittleEndian, &h); err != nil {
+		return v, err
+	}
+	v.ViewCount = h.ViewCount
+	v.Internal = h.Internal
+	for i := range v.Views {
+		v.Views[i].Name = h.Views[i].Name
+	}
+	for k := uint32(0); k < sec.Count; k++ {
+		var sh STCounterShard
+		so := off + SizeSTCountersHeader + uint64(k)*SizeSTCounterShard
+		if err := binary.Read(bytes.NewReader(s.mem[so:so+SizeSTCounterShard]), binary.LittleEndian, &sh); err != nil {
+			return v, err
+		}
+		v.TotalQueries += sh.TotalQueries
+		v.Denied += sh.Denied
+		v.ErrResponses += sh.ErrResponses
+		v.NewV4 += sh.NewV4
+		v.NewV6 += sh.NewV6
+		for i := range sh.ByQtype {
+			v.ByQtype[i] += sh.ByQtype[i]
+		}
+		for i := range sh.Views {
+			v.Views[i].Queries += sh.Views[i].Queries
+			v.Views[i].Denied += sh.Views[i].Denied
+			v.Views[i].ErrResponses += sh.Views[i].ErrResponses
+		}
+	}
+	return v, nil
 }
 
 // HasViewRec tells whether the file has VIEW_REC (format 1.2).
@@ -187,16 +231,20 @@ func (s *StateFile) HasViewRec() bool {
 	return ok
 }
 
-// ViewRec reads the VIEW_REC row of COUNTERS view index i, each counter
-// atomically (no seqlock, like COUNTERS). ok is false without the section.
+// ViewRec reads the VIEW_REC row of COUNTERS view index i, summing it over
+// the per-core shards; each counter atomically (no seqlock, like COUNTERS),
+// so the sum is not a snapshot. ok is false without the section.
 func (s *StateFile) ViewRec(i uint32) (v STViewRec, ok bool) {
 	sec, has := s.sections[STSectionViewRec]
-	if !has || i >= sec.Count {
+	if !has || i >= STMaxViews {
 		return v, false
 	}
-	off := sec.Off + uint64(i)*SizeSTViewRec
-	for k, p := range []*uint64{&v.Handled, &v.Rewritten, &v.DnssecSkipped, &v.OutsideWindow} {
-		*p = atomic.LoadUint64(s.u64(off + uint64(k)*8))
+	for k := uint32(0); k < sec.Count; k++ {
+		off := sec.Off + uint64(k)*SizeSTViewRecShard + uint64(i)*SizeSTViewRec
+		v.Handled += atomic.LoadUint64(s.u64(off))
+		v.Rewritten += atomic.LoadUint64(s.u64(off + 8))
+		v.DnssecSkipped += atomic.LoadUint64(s.u64(off + 16))
+		v.OutsideWindow += atomic.LoadUint64(s.u64(off + 24))
 	}
 	return v, true
 }
@@ -320,8 +368,9 @@ func EventRingSection(ring int) (uint32, error) {
 	return 0, fmt.Errorf("event ring %d, want 0..2", ring)
 }
 
-// EventRingHead is the ring's next sequence number (what the plugin writes
-// next); 0 = never written.
+// EventRingHead is the last sequence number written to the ring (state.dat
+// 6.0: head is the last number written, 0 = never written; the next event
+// the plugin writes gets head+1).
 func (s *StateFile) EventRingHead(ring int) uint64 {
 	id, err := EventRingSection(ring)
 	if err != nil {
@@ -340,8 +389,9 @@ func (s *StateFile) EventRingCount(ring int) uint64 {
 }
 
 // EventReader follows one event ring the way 8.2 prescribes for
-// clxone-dns-log: from head at start, skipping overwritten entries. Lost
-// counts the entries this reader missed, per reader (hours per ring).
+// clxone-dns-log: from head+1 at start, skipping overwritten entries.
+// Sequence numbers start at 1 (0 = slot never written); Lost counts the
+// entries this reader missed, per reader (hours per ring).
 type EventReader struct {
 	s    *StateFile
 	id   uint32
@@ -349,14 +399,15 @@ type EventReader struct {
 	Lost uint64
 }
 
-// NewEventReader starts at the current head of a ring (events before it are
-// not read). ring is RingSystem, RingSecurity or RingSchedule.
+// NewEventReader starts after the current head (events already written are
+// not read; the first event it waits for is head+1). ring is RingSystem,
+// RingSecurity or RingSchedule.
 func (s *StateFile) NewEventReader(ring int) *EventReader {
 	id, err := EventRingSection(ring)
 	if err != nil {
-		return &EventReader{s: s, id: STSectionEventRing}
+		return &EventReader{s: s, id: STSectionEventRing, next: 1}
 	}
-	return &EventReader{s: s, id: id, next: atomic.LoadUint64(s.u64(s.sections[id].Off))}
+	return &EventReader{s: s, id: id, next: atomic.LoadUint64(s.u64(s.sections[id].Off)) + 1}
 }
 
 // NewEventReaderFrom starts at a given sequence number (tests, resuming from
@@ -374,8 +425,12 @@ func (r *EventReader) Next() (ev STEvent, ok bool) {
 	ring := r.s.sections[r.id]
 	head := atomic.LoadUint64(r.s.u64(ring.Off))
 	n := uint64(ring.Count)
-	for r.next < head {
-		off := ring.Off + STRingHeaderSize + (r.next%n)*SizeSTEvent
+	if r.next < 1 {
+		r.next = 1 // 6.0: sequence numbers start at 1; 0 is never an event
+	}
+	for r.next <= head {
+		// 6.0: sequence n lives in slot (n-1) % count.
+		off := ring.Off + STRingHeaderSize + ((r.next-1)%n)*SizeSTEvent
 		seq := r.s.u64(off)
 		s1 := atomic.LoadUint64(seq)
 		switch {
@@ -389,12 +444,13 @@ func (r *EventReader) Next() (ev STEvent, ok bool) {
 			r.next++
 			return ev, true
 		case s1 < r.next || s1 == ^uint64(0):
-			return ev, false // not written yet (or being written)
+			// Not written yet (0: the slot is still empty, or being written).
+			return ev, false
 		default:
 			// Overwritten: jump to the oldest entry still in the ring.
-			skipTo := head - n
-			if head < n {
-				skipTo = 0
+			skipTo := uint64(1)
+			if head >= n {
+				skipTo = head - n + 1
 			}
 			if skipTo <= r.next {
 				skipTo = r.next + 1

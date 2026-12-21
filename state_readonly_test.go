@@ -36,8 +36,8 @@ func TestOpenStateReadOnly(t *testing.T) {
 	if _, ok := r.Next(); ok {
 		t.Fatal("event read from an empty ring")
 	}
-	if s.EventRingHead(RingSecurity) != 1 || s.EventRingCount(RingSecurity) != 4 ||
-		s.EventRingHead(RingSchedule) != 1 || s.EventRingCount(RingSchedule) != 4 {
+	if s.EventRingHead(RingSecurity) != 0 || s.EventRingCount(RingSecurity) != 4 ||
+		s.EventRingHead(RingSchedule) != 0 || s.EventRingCount(RingSchedule) != 4 {
 		t.Fatalf("rings: heads %d/%d counts %d/%d", s.EventRingHead(RingSecurity), s.EventRingHead(RingSchedule),
 			s.EventRingCount(RingSecurity), s.EventRingCount(RingSchedule))
 	}
@@ -60,11 +60,12 @@ func TestOpenStateReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if _, err := f.WriteAt(ev, int64(ring.Off+STRingHeaderSize+1*SizeSTEvent)); err != nil {
+	// state.dat 6.0: sequence 1 is in slot 0, head is the last sequence written.
+	if _, err := f.WriteAt(ev, int64(ring.Off+STRingHeaderSize)); err != nil {
 		t.Fatal(err)
 	}
 	head := make([]byte, 8)
-	binary.LittleEndian.PutUint64(head, 2)
+	binary.LittleEndian.PutUint64(head, 1)
 	if _, err := f.WriteAt(head, int64(ring.Off)); err != nil {
 		t.Fatal(err)
 	}

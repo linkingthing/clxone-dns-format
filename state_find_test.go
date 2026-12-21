@@ -30,8 +30,7 @@ func fakeStateImage(t *testing.T, slots uint32, seed uint32) []byte {
 	binary.LittleEndian.PutUint32(status[4:], seed)
 	ring := func(stride, n uint32) []byte {
 		b := make([]byte, STRingHeaderSize+int(stride*n))
-		binary.LittleEndian.PutUint64(b, 1)
-		return b
+		return b // head 0: no event written yet (state.dat 6.0)
 	}
 	b := New(FileState, StateFormatMajor, StateFormatMinor, 1, "find-test").
 		AddScalar(STSectionStatus, status).
@@ -39,7 +38,7 @@ func fakeStateImage(t *testing.T, slots uint32, seed uint32) []byte {
 		AddSection(STSectionDomains, SectionRequired, SizeSTDomain, 4, make([]byte, SizeSTDomain*4)).
 		AddSection(STSectionCache, SectionRequired, SizeSTCache, 4, make([]byte, SizeSTCache*4)).
 		AddSection(STSectionGlsbStats, SectionRequired, SizeSTGlsbStat, 4, make([]byte, SizeSTGlsbStat*4)).
-		AddScalar(STSectionCounters, make([]byte, SizeSTCounters)).
+		AddSection(STSectionCounters, SectionRequired, SizeSTCounterShard, 1, make([]byte, SizeSTCounters)).
 		AddSection(STSectionCmdRing, SectionRequired, SizeSTCmd, 4, ring(SizeSTCmd, 4)).
 		AddSection(STSectionEventRing, SectionRequired, SizeSTEvent, 4, ring(SizeSTEvent, 4)).
 		AddSection(STSectionTunnelClients, SectionRequired, SizeSTTunClient, 4, make([]byte, SizeSTTunClient*4)).
