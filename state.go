@@ -114,7 +114,9 @@ func (e *STEvent) DenyMerged() uint32 {
 // reads and the plugin writes (04 section 9). 6 (6.0, 12-21): event ring
 // sequence numbers start at 1 (head = last written, 0 = never written;
 // slots are (seq-1) % count); COUNTERS and VIEW_REC are split into per-core
-// shards (04 7.3, 7.5, 8.2); 5.x files are not read. 5 (5.0, 12-17, plan 46):
+// shards (04 7.3, 7.5, 8.2); 6.1 (12-22): GLSB_STATS also holds one row per
+// domain and resource pool (pool_id != 0, target_kind 0, target_id 0), the
+// row layout is unchanged; 5.x files are not read. 5 (5.0, 12-17, plan 46):
 // type 9 carries the actual query name in the common qname and the GLSB
 // domain's own name at 848..1104 (len 1104), via_alias is retired; st_event
 // grew from 896 to 1152 bytes; 4.x files are not read (04 8.2). 4 (4.0,
@@ -126,7 +128,7 @@ func (e *STEvent) DenyMerged() uint32 {
 // st_online byte 27 (was padding) BanReason.
 const (
 	StateFormatMajor uint16 = 6
-	StateFormatMinor uint16 = 0
+	StateFormatMinor uint16 = 1
 )
 
 // BanReasonNone is STOnline.BanReason with no entry ban (04 section 4, 3.1).
