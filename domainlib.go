@@ -221,11 +221,14 @@ func fnv1a64(seed uint32, b []byte) uint64 {
 
 // slotsFor is the smallest power of two keeping the load at most 50%.
 func slotsFor(n int) uint32 {
-	s := uint32(1)
-	for int(s) < 2*n {
+	if n > 1<<30 {
+		panic(fmt.Sprintf("slotsFor: %d entries exceed the 1<<30 limit", n))
+	}
+	s := uint64(1)
+	for s < 2*uint64(n) {
 		s <<= 1
 	}
-	return s
+	return uint32(s)
 }
 
 type pool struct {

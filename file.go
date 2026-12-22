@@ -310,13 +310,15 @@ var nowMs = func() uint64 { return uint64(time.Now().UnixMilli()) }
 // Publish writes data to path atomically: tmp file, fsync, rename, fsync dir.
 func Publish(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
-	tmp := fmt.Sprintf("%s.tmp.%d", path, os.Getpid())
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".tmp.*")
 	if err != nil {
 		return err
 	}
-	if _, err = f.Write(data); err == nil {
-		err = f.Sync()
+	tmp := f.Name()
+	if err = f.Chmod(perm); err == nil {
+		if _, err = f.Write(data); err == nil {
+			err = f.Sync()
+		}
 	}
 	if cerr := f.Close(); err == nil {
 		err = cerr

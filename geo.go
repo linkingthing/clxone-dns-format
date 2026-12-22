@@ -273,7 +273,7 @@ func collect(kind string, items []geoItem, warn *[]string) (v4, v6 []geoNet) {
 			p, err := netip.ParsePrefix(str)
 			if err != nil {
 				a, aerr := netip.ParseAddr(str)
-				if aerr != nil {
+				if aerr != nil || a.Zone() != "" {
 					*warn = append(*warn, fmt.Sprintf("%s %s: bad network %q, skipped", kind, o.key, raw))
 					continue
 				}
@@ -394,6 +394,9 @@ func NewGeoIndex(regions []GeoRegion, isps []GeoISP) *GeoIndex {
 			idx = uint32(len(g.recs))
 			index[r.Path] = idx
 			g.recs = append(g.recs, GeoRegionRec{ID: r.IDs})
+		} else if g.recs[idx].ID != r.IDs {
+			g.Warnings = append(g.Warnings, fmt.Sprintf("region %q: repeated with different ids %v and %v, keeping the first",
+				r.Path, g.recs[idx].ID, r.IDs))
 		}
 		items = append(items, geoItem{owner{idx, r.depth(), r.Path}, r.Networks})
 	}

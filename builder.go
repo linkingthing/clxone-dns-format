@@ -11,8 +11,8 @@ import (
 //
 // Usage: New(FileType...), AddSection for each section, then Build.
 // Sections may be added in any order; the builder lays them out 64-byte
-// aligned after the header and the section table, in reverse order of
-// addition, so callers never compute offsets themselves.
+// aligned after the header and the section table, in the order they were
+// added, so callers never compute offsets themselves.
 type Builder struct {
 	ft       FileType
 	major    uint16
@@ -61,7 +61,8 @@ func (b *Builder) Dep(ft FileType, version uint64) *Builder {
 }
 
 // AddSection appends a section. stride and count describe the element layout
-// (0,0 for scalar sections). The data is copied.
+// (0,0 for scalar sections). The slice is retained, not copied: Build copies
+// it into the file, so the caller must not modify data until Build returns.
 func (b *Builder) AddSection(id uint32, flags uint32, stride, count uint32, data []byte) *Builder {
 	b.sections = append(b.sections, builderSection{
 		id: id, flags: flags, stride: stride, count: count, data: data,
@@ -191,7 +192,9 @@ const (
 	SecSectionEcsSources uint32 = 19
 )
 
-// ReadSection returns the raw bytes of section id from a loaded file.
+// ReadSection returns the raw bytes of section id from a loaded file. The
+// returned slice aliases the loaded image (and the mmap of a mapped file):
+// callers must treat it as read-only and copy it to keep it.
 func (f *File) ReadSection(id uint32) ([]byte, Section, error) {
 	for _, s := range f.Sections {
 		if s.ID == id {

@@ -35,7 +35,11 @@ func OpenHealthWriter(path string) (*HealthWriter, error) {
 	if err != nil {
 		return nil, err
 	}
-	mem, err := syscall.Mmap(int(f.Fd()), 0, int(st.Size()), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	n, err := mmapLen(st.Size(), maxMmapSize)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	mem, err := syscall.Mmap(int(f.Fd()), 0, n, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
 	if err != nil {
 		return nil, fmt.Errorf("mmap %s: %w", path, err)
 	}
@@ -82,6 +86,10 @@ func newHealthWriter(mem []byte) (*HealthWriter, error) {
 func (w *HealthWriter) Close() error { return syscall.Munmap(w.mem) }
 
 // Sync asks the kernel to write dirty pages back (6.1: every 10 seconds).
+// It uses MS_ASYNC, as 00_common.md 7.1 item 5 and 02_health_table.md 5
+// prescribe for the health table: other processes see the writes through
+// the shared mapping at once, and a health table lost on power failure is
+// rebuilt by the agent from its local database.
 func (w *HealthWriter) Sync() error { return msync(w.mem) }
 
 func (w *HealthWriter) seq(off uint64) *uint32 {
@@ -98,14 +106,46 @@ func (w *HealthWriter) write(off uint64, size int, fill func(b []byte)) {
 	atomic.AddUint32(seq, 1)
 }
 
+// encodeMemberSlot writes the fields of an HTMemberSlot (everything but
+// Seq) into b, which is a slot image past its 4-byte seqlock word. The
+// offsets mirror struct ht_member_slot (02_health_table.md 3).
+func encodeMemberSlot(b []byte, s *HTMemberSlot) {
+	le := binary.LittleEndian
+	le.PutUint32(b[0:], s.Flags)
+	le.PutUint32(b[4:], s.DomainID)
+	le.PutUint32(b[8:], s.PoolID)
+	b[12], b[13] = s.TargetKind, s.Reach
+	b[14], b[15] = 0, 0 // pad
+	le.PutUint32(b[16:], s.TargetID)
+	le.PutUint64(b[20:], s.ValidUntilMs)
+	le.PutUint32(b[28:], s.RTTUs)
+	le.PutUint16(b[32:], s.BizLoad)
+	le.PutUint16(b[34:], s.LinkLoad)
+	le.PutUint64(b[36:], s.LoadValidUntilMs)
+	le.PutUint64(b[44:], s.HealthVersion)
+	le.PutUint64(b[52:], s.LoadVersion)
+}
+
+// encodePoolSlot writes the fields of an HTPoolSlot without Seq (offsets of
+// struct ht_pool_slot, 02_health_table.md 3).
+func encodePoolSlot(b []byte, s *HTPoolSlot) {
+	le := binary.LittleEndian
+	le.PutUint32(b[0:], s.Flags)
+	le.PutUint32(b[4:], s.DomainID)
+	le.PutUint32(b[8:], s.PoolID)
+	b[12] = s.Status
+	for i := 13; i < 20; i++ {
+		b[i] = 0 // pad
+	}
+	le.PutUint64(b[20:], s.Version)
+}
+
 // SetMember replaces member slot i (everything but Seq).
 func (w *HealthWriter) SetMember(i uint32, s *HTMemberSlot) error {
 	if i >= w.MemberSlots {
 		return fmt.Errorf("member slot %d out of range (%d)", i, w.MemberSlots)
 	}
-	var buf bytes.Buffer
-	binary.Write(&buf, binary.LittleEndian, s)
-	w.write(w.memberOff+uint64(i)*SizeHTMemberSlot, SizeHTMemberSlot, func(b []byte) { copy(b, buf.Bytes()[4:]) })
+	w.write(w.memberOff+uint64(i)*SizeHTMemberSlot, SizeHTMemberSlot, func(b []byte) { encodeMemberSlot(b, s) })
 	return nil
 }
 
@@ -114,9 +154,7 @@ func (w *HealthWriter) SetPool(i uint32, s *HTPoolSlot) error {
 	if i >= w.PoolSlots {
 		return fmt.Errorf("pool slot %d out of range (%d)", i, w.PoolSlots)
 	}
-	var buf bytes.Buffer
-	binary.Write(&buf, binary.LittleEndian, s)
-	w.write(w.poolOff+uint64(i)*SizeHTPoolSlot, SizeHTPoolSlot, func(b []byte) { copy(b, buf.Bytes()[4:]) })
+	w.write(w.poolOff+uint64(i)*SizeHTPoolSlot, SizeHTPoolSlot, func(b []byte) { encodePoolSlot(b, s) })
 	return nil
 }
 
@@ -187,12 +225,16 @@ func (w *HealthWriter) MemberSeq(i uint32) (HTMemberSlot, bool) {
 	return s, true
 }
 
-// msync with MS_ASYNC (value 1 on Linux and Darwin).
+// msyncFlags is MS_ASYNC (Linux 1, Darwin 1): the health table is flushed
+// for visibility every 10 seconds, not synced for power-loss durability
+// (00_common.md 7.1 item 5, 02_health_table.md 5).
+const msyncFlags = syscall.MS_ASYNC
+
 func msync(b []byte) error {
 	if len(b) == 0 {
 		return nil
 	}
-	_, _, e := syscall.Syscall(syscall.SYS_MSYNC, uintptr(unsafe.Pointer(&b[0])), uintptr(len(b)), 1)
+	_, _, e := syscall.Syscall(syscall.SYS_MSYNC, uintptr(unsafe.Pointer(&b[0])), uintptr(len(b)), msyncFlags)
 	if e != 0 {
 		return e
 	}

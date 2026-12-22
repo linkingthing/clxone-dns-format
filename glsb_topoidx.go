@@ -117,13 +117,28 @@ type topoRecs struct {
 	recs  []GlsbRecordRec
 }
 
+// The slices below return nil instead of panicking when an encoded offset
+// or count is past the slice; BuildGlsb validates the records first, so the
+// checks only guard against malformed input reaching this file.
+
 func (t *topoRecs) conds(off uint32, n uint16) []GlsbTopoCondRec {
+	if uint64(off)+uint64(n) > uint64(len(t.e.conds)) {
+		return nil
+	}
 	return t.e.conds[off : off+uint32(n)]
 }
 
-func (t *topoRecs) ids(c GlsbTopoCondRec) []uint32 { return t.e.ids[c.ValsOff : c.ValsOff+c.ValsCount] }
+func (t *topoRecs) ids(c GlsbTopoCondRec) []uint32 {
+	if uint64(c.ValsOff)+uint64(c.ValsCount) > uint64(len(t.e.ids)) {
+		return nil
+	}
+	return t.e.ids[c.ValsOff : c.ValsOff+c.ValsCount]
+}
 
 func (t *topoRecs) nets(c GlsbTopoCondRec) []GlsbNetRec {
+	if uint64(c.ValsOff)+uint64(c.ValsCount) > uint64(len(t.e.nets)) {
+		return nil
+	}
 	return t.e.nets[c.ValsOff : c.ValsOff+c.ValsCount]
 }
 
@@ -300,9 +315,15 @@ func (t *topoRecs) condsMet(cs []GlsbTopoCondRec, s *condSubject) bool {
 func (t *topoRecs) subject(m GlsbMemberRec, pool uint32) condSubject {
 	s := condSubject{pool: pool}
 	if m.Kind == GlsbMemberService {
+		if uint64(m.Target) >= uint64(len(t.svcs)) {
+			return s
+		}
 		v := t.svcs[m.Target]
 		s.family, s.addr, s.region, s.isp, s.dc, s.service = v.Family, v.AnswerIP, v.Region, v.ISP, v.DataCenter, v.StableID
 	} else {
+		if uint64(m.Target) >= uint64(len(t.recs)) {
+			return s
+		}
 		v := t.recs[m.Target]
 		s.family, s.addr, s.region, s.isp, s.dc = v.Family, v.Addr, v.Region, v.ISP, v.DataCenter
 	}
@@ -328,6 +349,9 @@ func buildTopoIndex(seed uint32, groups []GlsbTopoGroupRec, rules []GlsbTopoRule
 		var wild []uint32
 		classOf := map[string]uint32{}
 		for p := uint32(0); p < g.RulesCount; p++ {
+			if uint64(g.RulesOff)+uint64(p) >= uint64(len(rules)) {
+				break
+			}
 			r := rules[g.RulesOff+p]
 			dk := t.dstKey(r)
 			c, ok := classOf[dk]
@@ -387,7 +411,7 @@ func buildTopoIndex(seed uint32, groups []GlsbTopoGroupRec, rules []GlsbTopoRule
 	// Destination bitmaps: domains, then pools.
 	use := func(group uint32, off, count uint32, pool uint32) GlsbTopoDstUseRec {
 		u := GlsbTopoDstUseRec{BitsOff: GlsbNone}
-		if group == GlsbNone || count == 0 {
+		if group == GlsbNone || count == 0 || uint64(group) >= uint64(len(classRep)) {
 			return u
 		}
 		words := (count + 63) / 64
@@ -400,6 +424,9 @@ func buildTopoIndex(seed uint32, groups []GlsbTopoGroupRec, rules []GlsbTopoRule
 			dst := t.conds(r.DstOff, r.DstCount)
 			w := make([]uint64, words)
 			for k := uint32(0); k < count; k++ {
+				if uint64(off)+uint64(k) >= uint64(len(e.member)) {
+					continue
+				}
 				s := t.subject(e.member[off+k], pool)
 				if t.condsMet(dst, &s) {
 					w[k/64] |= 1 << (k % 64)

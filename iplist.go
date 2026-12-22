@@ -104,6 +104,9 @@ func (e *SecIPList) Prefix() netip.Prefix {
 }
 
 func checkSecIPList(e *SecIPList) error {
+	if e.Kind != IPListBlack && e.Kind != IPListWhite && e.Kind != IPListManualBan {
+		return fmt.Errorf("ip list: kind %d", e.Kind)
+	}
 	bits := 128
 	switch e.Family {
 	case 4:

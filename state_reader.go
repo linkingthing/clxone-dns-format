@@ -67,7 +67,11 @@ func openState(path string, readOnly bool) (*StateFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	mem, err := syscall.Mmap(int(f.Fd()), 0, int(st.Size()), prot, syscall.MAP_SHARED)
+	n, err := mmapLen(st.Size(), maxMmapSize)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	mem, err := syscall.Mmap(int(f.Fd()), 0, n, prot, syscall.MAP_SHARED)
 	if err != nil {
 		return nil, fmt.Errorf("mmap %s: %w", path, err)
 	}
@@ -78,6 +82,19 @@ func openState(path string, readOnly bool) (*StateFile, error) {
 	}
 	s.readOnly = readOnly
 	return s, nil
+}
+
+// maxMmapSize is the largest file size an int can hold on this platform;
+// syscall.Mmap takes an int length, so a larger file cannot be mapped.
+var maxMmapSize = int64(^uint(0) >> 1)
+
+// mmapLen converts a file size into a mapping length, rejecting negative
+// values and sizes past maxInt.
+func mmapLen(size, maxInt int64) (int, error) {
+	if size < 0 || size > maxInt {
+		return 0, fmt.Errorf("file size %d cannot be mapped", size)
+	}
+	return int(size), nil
 }
 
 func newStateFile(mem []byte) (*StateFile, error) {
@@ -200,11 +217,39 @@ func (s *StateFile) entry(id uint32, i uint32, size int, out any) error {
 	return s.copySeq(sec.Off+uint64(i)*uint64(sec.Stride), size, out)
 }
 
-// Status copies STATUS.
-func (s *StateFile) Status() (STStatus, error) {
+// decodeStatus decodes STStatus from a copied STATUS image (04 7.1).
+func decodeStatus(b []byte) STStatus {
+	le := binary.LittleEndian
 	var v STStatus
-	err := s.copySeq(s.sections[STSectionStatus].Off, SizeSTStatus, &v)
-	return v, err
+	v.Seq = le.Uint32(b[0:])
+	v.DomainHashSeed = le.Uint32(b[4:])
+	copy(v.PluginVersion[:], b[8:40])
+	v.StartedAtMs = le.Uint64(b[40:])
+	v.HeartbeatMs = le.Uint64(b[48:])
+	for i := range v.Files {
+		o := 56 + i*16
+		v.Files[i].LoadedVersion = le.Uint64(b[o:])
+		v.Files[i].LastError = le.Uint32(b[o+8:])
+	}
+	for i := range v.SupportedMajorMin {
+		v.SupportedMajorMin[i] = le.Uint16(b[152+2*i:])
+		v.SupportedMajorMax[i] = le.Uint16(b[164+2*i:])
+	}
+	v.Degraded = le.Uint32(b[176:])
+	v.HealthLastUpdateMs = le.Uint64(b[184:])
+	v.CmdDoneID = le.Uint64(b[192:])
+	v.CmdLastResult = le.Uint32(b[200:])
+	v.InstanceID = le.Uint64(b[208:])
+	return v
+}
+
+// Status copies STATUS under its seqlock.
+func (s *StateFile) Status() (STStatus, error) {
+	var buf [SizeSTStatus]byte
+	if err := s.copySeqBuf(s.sections[STSectionStatus].Off, buf[:]); err != nil {
+		return STStatus{}, err
+	}
+	return decodeStatus(buf[:]), nil
 }
 
 // Counters reads COUNTERS (04 7.3, state.dat 6.0): the shared header
@@ -214,34 +259,31 @@ func (s *StateFile) Status() (STStatus, error) {
 func (s *StateFile) Counters() (STCounters, error) {
 	var v STCounters
 	sec := s.sections[STSectionCounters]
-	var h STCountersHeader
-	off := sec.Off
-	if err := binary.Read(bytes.NewReader(s.mem[off:off+SizeSTCountersHeader]), binary.LittleEndian, &h); err != nil {
-		return v, err
+	le := binary.LittleEndian
+	hdr := s.mem[sec.Off : sec.Off+SizeSTCountersHeader]
+	v.ViewCount = le.Uint32(hdr[0:])
+	for i := range v.Internal {
+		v.Internal[i] = le.Uint64(hdr[8+8*i:])
 	}
-	v.ViewCount = h.ViewCount
-	v.Internal = h.Internal
 	for i := range v.Views {
-		v.Views[i].Name = h.Views[i].Name
+		o := 264 + i*64 // STCountersHeader.Views: 64-byte names
+		copy(v.Views[i].Name[:], hdr[o:o+64])
 	}
 	for k := uint32(0); k < sec.Count; k++ {
-		var sh STCounterShard
-		so := off + SizeSTCountersHeader + uint64(k)*SizeSTCounterShard
-		if err := binary.Read(bytes.NewReader(s.mem[so:so+SizeSTCounterShard]), binary.LittleEndian, &sh); err != nil {
-			return v, err
+		sh := s.mem[sec.Off+SizeSTCountersHeader+uint64(k)*SizeSTCounterShard:]
+		v.TotalQueries += le.Uint64(sh[0:])
+		v.Denied += le.Uint64(sh[8:])
+		v.ErrResponses += le.Uint64(sh[16:])
+		v.NewV4 += le.Uint64(sh[24:])
+		v.NewV6 += le.Uint64(sh[32:])
+		for i := range v.ByQtype { // ByQtype at 40, 256 u64
+			v.ByQtype[i] += le.Uint64(sh[40+8*i:])
 		}
-		v.TotalQueries += sh.TotalQueries
-		v.Denied += sh.Denied
-		v.ErrResponses += sh.ErrResponses
-		v.NewV4 += sh.NewV4
-		v.NewV6 += sh.NewV6
-		for i := range sh.ByQtype {
-			v.ByQtype[i] += sh.ByQtype[i]
-		}
-		for i := range sh.Views {
-			v.Views[i].Queries += sh.Views[i].Queries
-			v.Views[i].Denied += sh.Views[i].Denied
-			v.Views[i].ErrResponses += sh.Views[i].ErrResponses
+		for i := range v.Views { // Views at 2088, 64 x 24 bytes
+			o := 2088 + i*24
+			v.Views[i].Queries += le.Uint64(sh[o:])
+			v.Views[i].Denied += le.Uint64(sh[o+8:])
+			v.Views[i].ErrResponses += le.Uint64(sh[o+16:])
 		}
 	}
 	return v, nil
