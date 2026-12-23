@@ -151,3 +151,72 @@ func TestGeoBuildLayout(t *testing.T) {
 		t.Fatalf("INFO %x, want %x", info, ib.Bytes())
 	}
 }
+
+// PG geo arrays may hold several networks in one comma-separated element
+// (e.g. "1.34.0.2/31,1.34.0.4/32"); each segment is parsed on its own.
+func TestGeoCollectCommaSeparated(t *testing.T) {
+	regions := []GeoRegion{
+		{Path: "AS-TW", IDs: [4]uint32{1, 2, 3}, Networks: []string{
+			"1.34.0.2/31,1.34.0.4/32",
+			"2001:db8::/32,2001:db9::1",
+		}},
+		{Path: "AS-CN", IDs: [4]uint32{1, 2, 4}, Networks: []string{
+			"10.0.0.0/8, bogus, 10.2.0.0/16, ::ffff:10.9.0.0/104",
+			"192.0.2.0/24, 192.0.3.0/24,",
+			", ,",
+		}},
+	}
+	g := NewGeoIndex(regions, nil)
+	for _, a := range []string{"1.34.0.2", "1.34.0.3", "1.34.0.4", "2001:db8::1", "2001:db9::1"} {
+		if reg, _ := g.Lookup(netip.MustParseAddr(a)); reg[2] != 3 {
+			t.Fatalf("%s = %v, want AS-TW", a, reg)
+		}
+	}
+	if reg, _ := g.Lookup(netip.MustParseAddr("1.34.0.5")); reg != [4]uint32{} {
+		t.Fatalf("1.34.0.5 = %v", reg)
+	}
+	for _, a := range []string{"10.1.1.1", "10.2.3.4", "192.0.2.5", "192.0.3.5"} {
+		if reg, _ := g.Lookup(netip.MustParseAddr(a)); reg[2] != 4 {
+			t.Fatalf("%s = %v, want AS-CN", a, reg)
+		}
+	}
+	ws := strings.Join(g.Warnings, "\n")
+	if got := strings.Count(ws, "bad network"); got != 1 || !strings.Contains(ws, `bad network "bogus"`) {
+		t.Fatalf("bad network warnings = %d:\n%s", got, ws)
+	}
+	if got := strings.Count(ws, "IPv4-mapped"); got != 1 || !strings.Contains(ws, "::ffff:10.9.0.0/104") {
+		t.Fatalf("IPv4-mapped warnings = %d:\n%s", got, ws)
+	}
+	if len(g.Warnings) != 2 {
+		t.Fatalf("warnings = %v", g.Warnings)
+	}
+}
+
+// A comma-separated element must produce the same file as the equivalent
+// separate elements.
+func TestGeoBuildCommaSeparatedSameOutput(t *testing.T) {
+	split := []GeoRegion{
+		{Path: "AS-CN", IDs: [4]uint32{1, 2}, Networks: []string{"10.0.0.0/8, 10.1.0.0/16"}},
+		{Path: "AS-US", IDs: [4]uint32{4, 5}, Networks: []string{"2001:db8::/32,2001:db9::/32"}},
+	}
+	sep := []GeoRegion{
+		{Path: "AS-CN", IDs: [4]uint32{1, 2}, Networks: []string{"10.0.0.0/8", "10.1.0.0/16"}},
+		{Path: "AS-US", IDs: [4]uint32{4, 5}, Networks: []string{"2001:db8::/32", "2001:db9::/32"}},
+	}
+	isps := []GeoISP{{Code: "ISP1", ID: 7, Networks: []string{"10.0.0.0/8,10.0.0.0/8"}}}
+	ispsSep := []GeoISP{{Code: "ISP1", ID: 7, Networks: []string{"10.0.0.0/8"}}}
+	d1, w1, err := BuildGeo(split, isps, 99, 5, "geo-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2, w2, err := BuildGeo(sep, ispsSep, 99, 5, "geo-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(w1) != 0 || len(w2) != 0 {
+		t.Fatalf("warnings %v / %v", w1, w2)
+	}
+	if !bytes.Equal(d1, d2) {
+		t.Fatalf("BuildGeo differs for comma-separated vs separate networks")
+	}
+}

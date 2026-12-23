@@ -269,28 +269,37 @@ func collect(kind string, items []geoItem, warn *[]string) (v4, v6 []geoNet) {
 	for it := range items {
 		o := items[it].o
 		for _, raw := range items[it].nets {
-			str := strings.TrimSpace(raw)
-			p, err := netip.ParsePrefix(str)
-			if err != nil {
-				a, aerr := netip.ParseAddr(str)
-				if aerr != nil || a.Zone() != "" {
-					*warn = append(*warn, fmt.Sprintf("%s %s: bad network %q, skipped", kind, o.key, raw))
+			// PG geo arrays sometimes hold several networks in one element
+			// (e.g. "1.34.0.2/31,1.34.0.4/32"): split on commas, trim each
+			// segment and skip empty ones. Warnings name the offending
+			// trimmed segment (identical to raw when there is no comma).
+			for seg := range strings.SplitSeq(raw, ",") {
+				str := strings.TrimSpace(seg)
+				if str == "" {
 					continue
 				}
-				p = netip.PrefixFrom(a, a.BitLen())
-			}
-			p = p.Masked()
-			if p.Addr().Is4In6() {
-				*warn = append(*warn, fmt.Sprintf("%s %s: IPv4-mapped network %s, skipped (use the IPv4 form)", kind, o.key, raw))
-				continue
-			}
-			if p.Addr().Is4() {
-				b := p.Addr().As4()
-				c4 = append(c4, geoClaim[uint32]{binary.BigEndian.Uint32(b[:]), uint8(p.Bits()), uint32(it)})
-			} else {
-				b := p.Addr().As16()
-				c6 = append(c6, geoClaim[u128]{u128{binary.BigEndian.Uint64(b[:8]), binary.BigEndian.Uint64(b[8:])},
-					uint8(p.Bits()), uint32(it)})
+				p, err := netip.ParsePrefix(str)
+				if err != nil {
+					a, aerr := netip.ParseAddr(str)
+					if aerr != nil || a.Zone() != "" {
+						*warn = append(*warn, fmt.Sprintf("%s %s: bad network %q, skipped", kind, o.key, str))
+						continue
+					}
+					p = netip.PrefixFrom(a, a.BitLen())
+				}
+				p = p.Masked()
+				if p.Addr().Is4In6() {
+					*warn = append(*warn, fmt.Sprintf("%s %s: IPv4-mapped network %s, skipped (use the IPv4 form)", kind, o.key, str))
+					continue
+				}
+				if p.Addr().Is4() {
+					b := p.Addr().As4()
+					c4 = append(c4, geoClaim[uint32]{binary.BigEndian.Uint32(b[:]), uint8(p.Bits()), uint32(it)})
+				} else {
+					b := p.Addr().As16()
+					c6 = append(c6, geoClaim[u128]{u128{binary.BigEndian.Uint64(b[:8]), binary.BigEndian.Uint64(b[8:])},
+						uint8(p.Bits()), uint32(it)})
+				}
 			}
 		}
 	}
