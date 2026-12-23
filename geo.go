@@ -253,7 +253,9 @@ func resolveClaims[T comparable](kind string, claims []geoClaim[T], items []geoI
 				cur = win
 				continue
 			}
-			cur = next
+			if next.beats(cur) {
+				cur = next
+			}
 		}
 		nets = append(nets, mkNet(claims[i].key, claims[i].bits, cur.value))
 		i = j

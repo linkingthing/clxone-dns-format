@@ -293,8 +293,10 @@ func CheckTsigRule(r *TsigRule) error {
 		if c.Op == TsigOpNone && c.Text != "" {
 			return fmt.Errorf("rule %d cond %d: text with op none", r.ID, i)
 		}
-		if c.Op != TsigOpNone && (len(c.Text) < 1 || len(c.Text) > 63) {
-			return fmt.Errorf("rule %d cond %d: text length %d, want 1..63", r.ID, i, len(c.Text))
+		if c.Op != TsigOpNone {
+			if n := len(strings.ToLower(c.Text)); n < 1 || n > 63 {
+				return fmt.Errorf("rule %d cond %d: text length %d, want 1..63", r.ID, i, n)
+			}
 		}
 		if c.MinLen != 0 && c.MaxLen != 0 && c.MinLen > c.MaxLen {
 			return fmt.Errorf("rule %d cond %d: min_len > max_len", r.ID, i)

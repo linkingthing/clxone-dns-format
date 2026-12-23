@@ -3,6 +3,7 @@
 package format
 
 import (
+	"bytes"
 	"encoding/binary"
 	"os"
 	"path/filepath"
@@ -103,5 +104,43 @@ func TestHealthWriterRejects(t *testing.T) {
 	}
 	if _, err := OpenHealthWriter(filepath.Join(dir, "missing")); err == nil {
 		t.Fatal("missing file opened")
+	}
+}
+
+// P2-3: INFO slot counts must match the MEMBER_SLOTS and POOL_SLOTS counts,
+// as the plugin requires (clxg_health.c).
+func TestHealthWriterRejectsSlotCountMismatch(t *testing.T) {
+	build := func(infoMember, infoPool, memberCount, poolCount uint32) []byte {
+		var ib bytes.Buffer
+		if err := binary.Write(&ib, binary.LittleEndian, &HTInfo{LayoutGen: 1, MemberSlotCount: infoMember,
+			PoolSlotCount: infoPool, ReadRetryMax: 4}); err != nil {
+			t.Fatal(err)
+		}
+		data, err := New(FileHealthTable, 1, 0, 1, "test").
+			AddScalar(HTSectionInfo, ib.Bytes()).
+			AddSection(HTSectionMemberSlots, SectionRequired, SizeHTMemberSlot, memberCount,
+				make([]byte, int(memberCount)*SizeHTMemberSlot)).
+			AddSection(HTSectionPoolSlots, SectionRequired, SizeHTPoolSlot, poolCount,
+				make([]byte, int(poolCount)*SizeHTPoolSlot)).
+			Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	if _, err := newHealthWriter(build(2, 1, 2, 1)); err != nil {
+		t.Fatalf("matching counts rejected: %v", err)
+	}
+	for _, c := range []struct {
+		name                         string
+		infoMember, infoPool, mc, pc uint32
+	}{
+		{"member count", 2, 1, 1, 1},
+		{"pool count", 1, 2, 1, 1},
+		{"both counts", 0, 0, 1, 1},
+	} {
+		if _, err := newHealthWriter(build(c.infoMember, c.infoPool, c.mc, c.pc)); err == nil {
+			t.Errorf("%s mismatch accepted", c.name)
+		}
 	}
 }

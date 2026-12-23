@@ -138,3 +138,30 @@ func TestBuildDomainLibMerge(t *testing.T) {
 		t.Error("rule section present without rules")
 	}
 }
+
+// P2-5: the 1..63 text length check applies to the lower-cased text that is
+// encoded (Unicode lower-casing can grow the byte count, e.g. U+023A).
+func TestCheckTsigRuleLengthAfterLower(t *testing.T) {
+	r := TsigRule{ID: 1, Conds: []TsigCond{{Label: 1, Op: TsigOpPrefix, Text: strings.Repeat("Ⱥ", 22)}}}
+	if n := len(r.Conds[0].Text); n > 63 {
+		t.Fatalf("fixture too long: %d bytes", n)
+	}
+	if err := CheckTsigRule(&r); err == nil {
+		t.Fatal("text growing past 63 bytes when lower-cased accepted")
+	}
+	lib := &DomainLib{TsigRules: []TsigRule{r}}
+	data, warn, err := BuildDomainLib(lib, 1, "t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(warn) != 1 || !strings.Contains(warn[0], "text length") {
+		t.Fatalf("warnings: %v", warn)
+	}
+	f, err := Parse(data, func(m uint16) bool { return m == 1 })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.ReadSection(DLSectionTsigRules); err == nil {
+		t.Fatal("rule section present after skipping the bad rule")
+	}
+}

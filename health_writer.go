@@ -74,7 +74,12 @@ func newHealthWriter(mem []byte) (*HealthWriter, error) {
 	if (ms.Count > 0 && ms.Stride != SizeHTMemberSlot) || (ps.Count > 0 && ps.Stride != SizeHTPoolSlot) {
 		return nil, fmt.Errorf("bad slot stride")
 	}
-	retryMax := binary.LittleEndian.Uint32(info[16:])
+	le := binary.LittleEndian
+	if le.Uint32(info[8:]) != ms.Count || le.Uint32(info[12:]) != ps.Count {
+		return nil, fmt.Errorf("INFO slot counts %d/%d do not match MEMBER_SLOTS/POOL_SLOTS counts %d/%d",
+			le.Uint32(info[8:]), le.Uint32(info[12:]), ms.Count, ps.Count)
+	}
+	retryMax := le.Uint32(info[16:])
 	if retryMax > 64 {
 		retryMax = 64
 	}

@@ -991,13 +991,11 @@ func BuildGlsb(s *GlsbSnapshot, version uint64, producer string, geoVersion uint
 	vs := append([]GlsbView(nil), s.Views...)
 	sort.SliceStable(vs, func(a, b int) bool { return vs[a].Name < vs[b].Name })
 	var views []GlsbViewRec
-	for i, v := range vs {
+	prevName := ""
+	for _, v := range vs {
 		switch {
 		case v.Name == "" || len(v.Name) > 255:
 			warn = append(warn, fmt.Sprintf("view %q: bad name, left out", v.Name))
-			continue
-		case i > 0 && vs[i-1].Name == v.Name:
-			warn = append(warn, fmt.Sprintf("view %q: twice, the second left out", v.Name))
 			continue
 		case v.Alg != GlsbViewAlgRR && v.Alg != GlsbViewAlgStatic && v.Alg != GlsbViewAlgNearest:
 			warn = append(warn, fmt.Sprintf("view %q: algorithm %d unknown, left out", v.Name, v.Alg))
@@ -1010,6 +1008,11 @@ func BuildGlsb(s *GlsbSnapshot, version uint64, producer string, geoVersion uint
 			warn = append(warn, fmt.Sprintf("view %q: %v, left out", v.Name, err))
 			continue
 		}
+		if v.Name == prevName {
+			warn = append(warn, fmt.Sprintf("view %q: twice, the second left out", v.Name))
+			continue
+		}
+		prevName = v.Name
 		views = append(views, GlsbViewRec{NameText: e.strs.str(v.Name), Alg: v.Alg, ReturnCount: v.ReturnCount,
 			TsMode: v.TsMode, TsStart: v.TsStart, TsEnd: v.TsEnd})
 	}

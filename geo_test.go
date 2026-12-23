@@ -220,3 +220,21 @@ func TestGeoBuildCommaSeparatedSameOutput(t *testing.T) {
 		t.Fatalf("BuildGeo differs for comma-separated vs separate networks")
 	}
 }
+
+// P1-1: two rows of one ISP id claim the same network (codes "A" and "Z");
+// the second row must not replace the first as the owner, so the best code
+// "A" still beats the other operator "M".
+func TestGeoResolveClaimsSameValueKeepsBestOwner(t *testing.T) {
+	isps := []GeoISP{
+		{ID: 1, Code: "A", Networks: []string{"10.0.0.0/8"}},
+		{ID: 1, Code: "Z", Networks: []string{"10.0.0.0/8"}},
+		{ID: 2, Code: "M", Networks: []string{"10.0.0.0/8"}},
+	}
+	g := NewGeoIndex(nil, isps)
+	if _, isp := g.Lookup(netip.MustParseAddr("10.1.2.3")); isp != 1 {
+		t.Fatalf("isp = %d, want 1 (the row with code A)", isp)
+	}
+	if len(g.Warnings) != 1 || !strings.Contains(g.Warnings[0], "keeping A") {
+		t.Fatalf("warnings: %v", g.Warnings)
+	}
+}

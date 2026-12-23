@@ -3,8 +3,10 @@
 package format
 
 import (
+	"encoding/binary"
 	"net/netip"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -95,5 +97,55 @@ func TestGlsbTimeStrategyRange(t *testing.T) {
 		if in != c.ok || (len(warn) == 0) != c.ok {
 			t.Errorf("mode %d %d-%d: in snapshot %v (warnings %v), want %v", c.mode, c.start, c.end, in, warn, c.ok)
 		}
+	}
+}
+
+// P2-4: a bad view with a name is skipped before the duplicate check, so a
+// valid view with the same name is kept; a second valid one is still left out.
+func TestBuildGlsbViewsBadSkippedBeforeDuplicate(t *testing.T) {
+	s := namesSnapshot()
+	s.Views = []GlsbView{
+		{Name: "v1", Alg: 99, ReturnCount: 1},
+		{Name: "v1", Alg: GlsbViewAlgRR, ReturnCount: 2},
+		{Name: "v2", Alg: GlsbViewAlgRR, ReturnCount: 1},
+		{Name: "v2", Alg: GlsbViewAlgStatic, ReturnCount: 3},
+	}
+	data, warn, err := BuildGlsb(s, 42, "test", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := strings.Join(warn, "\n")
+	if !strings.Contains(ws, `view "v1": algorithm 99 unknown`) {
+		t.Fatalf("warnings:\n%s", ws)
+	}
+	if strings.Contains(ws, `view "v1": twice`) {
+		t.Fatalf("valid v1 treated as duplicate:\n%s", ws)
+	}
+	if !strings.Contains(ws, `view "v2": twice`) {
+		t.Fatalf("second valid v2 not reported:\n%s", ws)
+	}
+	f, err := Parse(data, func(m uint16) bool { return m == GlsbFormatMajor })
+	if err != nil {
+		t.Fatal(err)
+	}
+	views, sec, err := f.ReadSection(GlsbSectionViews)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sec.Count != 2 {
+		t.Fatalf("views count = %d, want 2", sec.Count)
+	}
+	strs, _, _ := f.ReadSection(GlsbSectionStrings)
+	name := func(rec []byte) string {
+		off := binary.LittleEndian.Uint32(rec)
+		n := binary.LittleEndian.Uint32(rec[4:])
+		return string(strs[off : off+n])
+	}
+	if name(views[:SizeGlsbView]) != "v1" || views[10] != 2 {
+		t.Fatalf("first view %q count %d, want v1/2", name(views[:SizeGlsbView]), views[10])
+	}
+	second := views[SizeGlsbView : 2*SizeGlsbView]
+	if name(second) != "v2" || binary.LittleEndian.Uint16(second[8:]) != GlsbViewAlgRR {
+		t.Fatalf("second view %q alg %d, want v2/RR", name(second), binary.LittleEndian.Uint16(second[8:]))
 	}
 }

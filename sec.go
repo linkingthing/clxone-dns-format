@@ -363,8 +363,14 @@ func EncodeSecParams(p *SecParams) (map[uint32][]byte, error) {
 	out[SecSectionFailRcode] = encodeSecFailRcode(&p.FailRcode)
 	out[SecSectionGray] = encodeSecGray(&p.Gray)
 	out[SecSectionCacheProt] = encodeSecCacheProtect(&p.Cache)
+	if len(p.ExemptNets) > IPListMaxEntries {
+		return nil, fmt.Errorf("exempt nets: %d entries, at most %d", len(p.ExemptNets), IPListMaxEntries)
+	}
 	ex := make([]byte, len(p.ExemptNets)*SizeSecExemptNet)
 	for i := range p.ExemptNets {
+		if err := checkSecExemptNet(&p.ExemptNets[i]); err != nil {
+			return nil, fmt.Errorf("exempt net %d: %w", i, err)
+		}
 		encodeSecExemptNet(&p.ExemptNets[i], ex[i*SizeSecExemptNet:])
 	}
 	out[SecSectionExemptNets] = ex
@@ -459,6 +465,37 @@ func encodeSecCapacity(c *SecCapacity) []byte {
 func encodeSecExemptNet(n *SecExemptNet, b []byte) {
 	b[0], b[1], b[2] = n.Family, n.PrefixLen, n.Modules
 	copy(b[8:24], n.Addr[:])
+}
+
+// checkSecExemptNet checks an exempt network (05_sec.md 3.3): family 4/6,
+// IPv4 as ::ffff:a.b.c.d, prefix length 0..bits (the management accepts /0),
+// host bits 0, and a non-zero module bitmap.
+func checkSecExemptNet(e *SecExemptNet) error {
+	if e.Modules == 0 {
+		return fmt.Errorf("modules 0")
+	}
+	bits := 128
+	switch e.Family {
+	case 4:
+		if !netip.AddrFrom16(e.Addr).Is4In6() {
+			return fmt.Errorf("IPv4 element %x not ::ffff:a.b.c.d", e.Addr)
+		}
+		bits = 32
+	case 6:
+	default:
+		return fmt.Errorf("family %d", e.Family)
+	}
+	if int(e.PrefixLen) > bits {
+		return fmt.Errorf("family %d prefix length %d", e.Family, e.PrefixLen)
+	}
+	ip := netip.AddrFrom16(e.Addr)
+	if e.Family == 4 {
+		ip = ip.Unmap()
+	}
+	if p, _ := ip.Prefix(int(e.PrefixLen)); p.Addr() != ip {
+		return fmt.Errorf("%v/%d: host bits set", ip, e.PrefixLen)
+	}
+	return nil
 }
 
 func encodeSecDDoS(d *SecDDoS) []byte {
@@ -688,20 +725,42 @@ func EncodeSecEcsSources(list []SecEcsSource) ([]byte, error) {
 	out := make([]byte, len(list)*SizeSecEcsSource)
 	for i := range list {
 		e := &list[i]
-		full := uint8(128)
-		if e.Family == 4 {
-			full = 32
-		} else if e.Family != 6 {
-			return nil, fmt.Errorf("ecs source %d: family %d", i, e.Family)
-		}
-		if e.PrefixLen == 0 || e.PrefixLen > full {
-			return nil, fmt.Errorf("ecs source %d: prefix length %d", i, e.PrefixLen)
+		if err := checkSecEcsSource(e); err != nil {
+			return nil, fmt.Errorf("ecs source %d: %w", i, err)
 		}
 		b := out[i*SizeSecEcsSource:]
 		b[0], b[1], b[2] = e.Family, 0, e.PrefixLen
 		copy(b[16:32], e.Addr[:])
 	}
 	return out, nil
+}
+
+// checkSecEcsSource applies the checks of NewSecEcsSource to a stored
+// element (05_sec.md 3.5, clxg_ecs_validate): family 4/6, IPv4 as
+// ::ffff:a.b.c.d, prefix length 1..bits, host bits 0.
+func checkSecEcsSource(e *SecEcsSource) error {
+	bits := 128
+	switch e.Family {
+	case 4:
+		if !netip.AddrFrom16(e.Addr).Is4In6() {
+			return fmt.Errorf("IPv4 element %x not ::ffff:a.b.c.d", e.Addr)
+		}
+		bits = 32
+	case 6:
+	default:
+		return fmt.Errorf("family %d", e.Family)
+	}
+	if e.PrefixLen == 0 || int(e.PrefixLen) > bits {
+		return fmt.Errorf("family %d prefix length %d", e.Family, e.PrefixLen)
+	}
+	ip := netip.AddrFrom16(e.Addr)
+	if e.Family == 4 {
+		ip = ip.Unmap()
+	}
+	if p, _ := ip.Prefix(int(e.PrefixLen)); p.Addr() != ip {
+		return fmt.Errorf("%v/%d: host bits set", ip, e.PrefixLen)
+	}
+	return nil
 }
 
 func addEcsSourceSection(b *Builder, list []SecEcsSource) error {
