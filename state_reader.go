@@ -119,6 +119,7 @@ func newStateFile(mem []byte) (*StateFile, error) {
 		{STSectionGlsbStats, SizeSTGlsbStat, 0}, {STSectionCmdRing, SizeSTCmd, 0}, {STSectionEventRing, SizeSTEvent, 0},
 		{STSectionTunnelClients, SizeSTTunClient, 0}, {STSectionTunnelZones, SizeSTTunZone, 0},
 		{STSectionSecEventRing, SizeSTEvent, 0}, {STSectionSchedEventRing, SizeSTEvent, 0},
+		{STSectionGrayDay, SizeSTGrayDay, 0},
 	}
 	for _, w := range want {
 		sec, ok := s.sections[w.id]
@@ -130,6 +131,9 @@ func newStateFile(mem []byte) (*StateFile, error) {
 		case w.stride != 0 && (sec.Stride != w.stride || sec.Count == 0):
 			return nil, fmt.Errorf("section %d: stride %d count %d", w.id, sec.Stride, sec.Count)
 		}
+	}
+	if sec := s.sections[STSectionGrayDay]; sec.Count&(sec.Count-1) != 0 {
+		return nil, fmt.Errorf("section %d: count %d not a power of two", STSectionGrayDay, sec.Count)
 	}
 	if sec, ok := s.sections[STSectionRateStats]; ok && (sec.Stride != SizeSTRateStat || sec.Off%8 != 0 ||
 		sec.Size < uint64(sec.Stride)*uint64(sec.Count)) {
@@ -357,9 +361,52 @@ func decodeOnline(b []byte) (o STOnline) {
 	o.WinRD0 = le.Uint32(b[156:])
 	o.WinServfail = le.Uint32(b[160:])
 	o.WinLowTTL = le.Uint32(b[164:])
-	o.Day = le.Uint32(b[184:])
-	o.DayQueries = le.Uint32(b[188:])
 	return o
+}
+
+// GrayDay copies GRAY_DAY slot i under its seqlock (04 7.6, state.dat 7.0).
+func (s *StateFile) GrayDay(i uint32) (STGrayDay, error) {
+	sec := s.sections[STSectionGrayDay]
+	if i >= sec.Count {
+		return STGrayDay{}, fmt.Errorf("slot %d out of range (%d)", i, sec.Count)
+	}
+	var buf [SizeSTGrayDay]byte
+	if err := s.copySeqBuf(sec.Off+uint64(i)*uint64(sec.Stride), buf[:]); err != nil {
+		return STGrayDay{}, err
+	}
+	return decodeGrayDay(buf[:]), nil
+}
+
+// decodeGrayDay reads a copied GRAY_DAY slot by offset (04 7.6).
+func decodeGrayDay(b []byte) (g STGrayDay) {
+	le := binary.LittleEndian
+	g.Seq = le.Uint32(b[0:])
+	g.Flags = le.Uint32(b[4:])
+	copy(g.Addr[:], b[8:24])
+	g.Family, g.PrefixLen = b[24], b[25]
+	g.Day = le.Uint32(b[28:])
+	g.Queries = le.Uint64(b[32:])
+	g.LastSeenMs = le.Uint64(b[40:])
+	return g
+}
+
+// EachGrayDay calls fn for every in-use GRAY_DAY entry; entries that cannot
+// be read consistently are skipped and counted in the return value.
+func (s *StateFile) EachGrayDay(fn func(slot uint32, g *STGrayDay)) (skipped int) {
+	sec := s.sections[STSectionGrayDay]
+	var buf [SizeSTGrayDay]byte
+	var g STGrayDay
+	for i := uint32(0); i < sec.Count; i++ {
+		if err := s.copySeqBuf(sec.Off+uint64(i)*uint64(sec.Stride), buf[:]); err != nil {
+			skipped++
+			continue
+		}
+		g = decodeGrayDay(buf[:])
+		if g.Flags&STFlagInUse != 0 && g.Flags&STFlagTombstone == 0 {
+			fn(i, &g)
+		}
+	}
+	return skipped
 }
 
 func (s *StateFile) Domain(i uint32) (STDomain, error) {

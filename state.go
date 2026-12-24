@@ -28,6 +28,7 @@ const (
 	STSectionViewRec        uint32 = 12 // optional, format 1.2 (04_state_file.md 7.5)
 	STSectionSecEventRing   uint32 = 13 // required, format 3.0: security events 3, 4, 8 (04 8.2)
 	STSectionSchedEventRing uint32 = 14 // required, format 3.0: scheduling events 1, 2, 7 (04 8.2)
+	STSectionGrayDay        uint32 = 15 // required, format 7.0: gray daily limit counts (04 7.6)
 )
 
 // Event rings (04 8.2, format 3.0): EventReader takes one of these.
@@ -40,6 +41,7 @@ const (
 const (
 	SizeSTStatus   = 256
 	SizeSTOnline   = 512
+	SizeSTGrayDay  = 48 // 7.0: GRAY_DAY row (04 7.6)
 	SizeSTDomain   = 352
 	SizeSTCache    = 216
 	SizeSTGlsbStat = 88
@@ -59,6 +61,7 @@ const (
 	SizeSTViewRecShard     = SizeSTViewRec * STMaxViews // 2048: VIEW_REC per-core shard (04 7.5, 6.0)
 	STMaxViews             = 64                         // COUNTERS views and VIEW_REC rows per shard
 	STMaxShards            = 64                         // largest COUNTERS / VIEW_REC shard count
+	STGrayDaySlots         = 65536                      // GRAY_DAY slots of a plugin file (04 7.6)
 	STRingHeaderSize       = 64
 
 	STFlagInUse     uint32 = 1 << 0
@@ -111,24 +114,26 @@ func (e *STEvent) DenyMerged() uint32 {
 }
 
 // StateFormatMajor is the state.dat format major version this library
-// reads and the plugin writes (04 section 9). 6 (6.0, 12-21): event ring
-// sequence numbers start at 1 (head = last written, 0 = never written;
-// slots are (seq-1) % count); COUNTERS and VIEW_REC are split into per-core
-// shards (04 7.3, 7.5, 8.2); 6.1 (12-22): GLSB_STATS also holds one row per
-// domain and resource pool (pool_id != 0, target_kind 0, target_id 0), the
-// row layout is unchanged; 5.x files are not read. 5 (5.0, 12-17, plan 46):
+// reads and the plugin writes (04 section 9). 7 (7.0, 12-24): required
+// section 15 GRAY_DAY added (the gray daily limit counts in a table of
+// their own, keyed by family/address/prefix_len, so reclaiming an ONLINE
+// entry no longer loses them, 04 7.6); st_online lost Day and DayQueries
+// (the rest is reserved, still 512 bytes); 6.x files are not read. 6 (6.0,
+// 12-21): event ring sequence numbers start at 1 (head = last written, 0 =
+// never written; slots are (seq-1) % count); COUNTERS and VIEW_REC are split
+// into per-core shards (04 7.3, 7.5, 8.2); 6.1 (12-22): GLSB_STATS also holds
+// one row per domain and resource pool (pool_id != 0, target_kind 0,
+// target_id 0), the row layout is unchanged. 5 (5.0, 12-17, plan 46):
 // type 9 carries the actual query name in the common qname and the GLSB
 // domain's own name at 848..1104 (len 1104), via_alias is retired; st_event
-// grew from 896 to 1152 bytes; 4.x files are not read (04 8.2). 4 (4.0,
-// 12-09): st_online lost the hourly counts (HourDay, HourQueries,
-// HourServfail, HourDenied); Day and DayQueries keep the gray daily limit's
-// count and the rest is reserved. 3 (3.0): two required event rings were
-// added (sections 13, 14), section 8 keeps only system events, STATUS
-// gained instance_id and degraded bit 8 is retired. 3.1 (12-07) made
-// st_online byte 27 (was padding) BanReason.
+// grew from 896 to 1152 bytes. 4 (4.0, 12-09): st_online lost the hourly
+// counts (HourDay, HourQueries, HourServfail, HourDenied). 3 (3.0): two
+// required event rings were added (sections 13, 14), section 8 keeps only
+// system events, STATUS gained instance_id and degraded bit 8 is retired.
+// 3.1 (12-07) made st_online byte 27 (was padding) BanReason.
 const (
-	StateFormatMajor uint16 = 6
-	StateFormatMinor uint16 = 1
+	StateFormatMajor uint16 = 7
+	StateFormatMinor uint16 = 0
 )
 
 // BanReasonNone is STOnline.BanReason with no entry ban (04 section 4, 3.1).
@@ -340,9 +345,23 @@ type STOnline struct {
 	WinServfail     uint32
 	WinLowTTL       uint32
 	_               [4]uint32
-	Day             uint32 // local YYYYMMDD that DayQueries counts (4.0)
-	DayQueries      uint32 // queries on that local day (the gray daily limit)
-	_               [320]byte
+	_               [328]byte // 7.0: Day and DayQueries moved to STGrayDay (04 7.6)
+}
+
+// STGrayDay is one GRAY_DAY entry (04 7.6, state.dat 7.0): the gray daily
+// limit count of an address or network, independent of the ONLINE entry.
+// The key is {Family, PrefixLen, Addr}; a local day's count starts at 0
+// when Day changes.
+type STGrayDay struct {
+	Seq        uint32
+	Flags      uint32 // STFlagInUse, STFlagTombstone
+	Addr       [16]byte
+	Family     uint8
+	PrefixLen  uint8
+	_          [2]byte
+	Day        uint32 // local YYYYMMDD that Queries counts
+	Queries    uint64 // requests on that local day
+	LastSeenMs uint64
 }
 
 type STDomain struct {

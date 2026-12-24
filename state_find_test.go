@@ -35,6 +35,7 @@ func fakeStateImage(t *testing.T, slots uint32, seed uint32) []byte {
 	b := New(FileState, StateFormatMajor, StateFormatMinor, 1, "find-test").
 		AddScalar(STSectionStatus, status).
 		AddSection(STSectionOnline, SectionRequired, SizeSTOnline, slots, make([]byte, SizeSTOnline*int(slots))).
+		AddSection(STSectionGrayDay, SectionRequired, SizeSTGrayDay, 4, make([]byte, SizeSTGrayDay*4)).
 		AddSection(STSectionDomains, SectionRequired, SizeSTDomain, 4, make([]byte, SizeSTDomain*4)).
 		AddSection(STSectionCache, SectionRequired, SizeSTCache, 4, make([]byte, SizeSTCache*4)).
 		AddSection(STSectionGlsbStats, SectionRequired, SizeSTGlsbStat, 4, make([]byte, SizeSTGlsbStat*4)).

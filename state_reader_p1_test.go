@@ -25,7 +25,7 @@ func sampleOnline() STOnline {
 		Region: [4]uint32{1, 2, 3, 4}, ISP: 5, ASN: 6, CurConcurrency: -7,
 		TotalQueries: 8, AuthAnswers: 9, ErrResponses: 10, DeniedQueries: 11,
 		DenyReasons: 12, Violations: 13, WindowStartMs: 14, WinRequests: 15, WinUntrust: 16,
-		WinAbnormalType: 17, WinRD0: 18, WinServfail: 19, WinLowTTL: 20, Day: 20261221, DayQueries: 21,
+		WinAbnormalType: 17, WinRD0: 18, WinServfail: 19, WinLowTTL: 20,
 	}
 }
 

@@ -37,6 +37,7 @@ func TestGlsbStatPoolRow(t *testing.T) {
 	b := New(FileState, StateFormatMajor, StateFormatMinor, 1, "poolstat-test").
 		AddScalar(STSectionStatus, status).
 		AddSection(STSectionOnline, SectionRequired, SizeSTOnline, 4, make([]byte, SizeSTOnline*4)).
+		AddSection(STSectionGrayDay, SectionRequired, SizeSTGrayDay, 4, make([]byte, SizeSTGrayDay*4)).
 		AddSection(STSectionDomains, SectionRequired, SizeSTDomain, 4, make([]byte, SizeSTDomain*4)).
 		AddSection(STSectionCache, SectionRequired, SizeSTCache, 4, make([]byte, SizeSTCache*4)).
 		AddSection(STSectionGlsbStats, SectionRequired, SizeSTGlsbStat, 3, payload).
@@ -58,8 +59,8 @@ func TestGlsbStatPoolRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Header.FormatMajor != 6 || s.Header.FormatMinor != 1 {
-		t.Fatalf("version %d.%d, want 6.1", s.Header.FormatMajor, s.Header.FormatMinor)
+	if s.Header.FormatMajor != 7 || s.Header.FormatMinor != 0 {
+		t.Fatalf("version %d.%d, want 7.0", s.Header.FormatMajor, s.Header.FormatMinor)
 	}
 	var got []STGlsbStat
 	if skipped := s.EachGlsbStat(func(_ uint32, g *STGlsbStat) { got = append(got, *g) }); skipped != 0 || len(got) != 3 {
