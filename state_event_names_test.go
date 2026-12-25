@@ -102,8 +102,8 @@ func TestStateMajor(t *testing.T) {
 	if err != nil || h.FormatMajor != 7 || h.FormatMinor != StateFormatMinor || SizeSTEvent != 1152 {
 		t.Fatalf("header %+v %v, event %d", h, err, SizeSTEvent)
 	}
-	if StateFormatMajor != 7 || StateFormatMinor != 0 {
-		t.Fatalf("state version = %d.%d, want 7.0", StateFormatMajor, StateFormatMinor)
+	if StateFormatMajor != 7 || StateFormatMinor != 1 {
+		t.Fatalf("state version = %d.%d, want 7.1", StateFormatMajor, StateFormatMinor)
 	}
 	h.FormatMajor, h.FormatMinor = 6, 1
 	hb, err := marshalHeader(h, binary.LittleEndian.Uint32(img[52:]))

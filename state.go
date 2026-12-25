@@ -131,9 +131,12 @@ func (e *STEvent) DenyMerged() uint32 {
 // required event rings were added (sections 13, 14), section 8 keeps only
 // system events, STATUS gained instance_id and degraded bit 8 is retired.
 // 3.1 (12-07) made st_online byte 27 (was padding) BanReason.
+// 7.1 (12-25): scheduling event type 10 (not scheduled: the query was a
+// configured GLSB domain but did not enter GLSB scheduling, 52_not_glsb_reason_event.md);
+// layout unchanged, only a new event type.
 const (
 	StateFormatMajor uint16 = 7
-	StateFormatMinor uint16 = 0
+	StateFormatMinor uint16 = 1
 )
 
 // BanReasonNone is STOnline.BanReason with no entry ban (04 section 4, 3.1).
@@ -178,6 +181,8 @@ func EventLen(eventType uint16) uint16 {
 		return EventName1Off + EventNameSize
 	case 9: // its own layout to the end of data: glsb_domain at 848..1104 (EventSchedGlsbDomainOff)
 		return EventSchedGlsbDomainOff + EventSchedGlsbDomainSize
+	case 10: // not scheduled (7.1, 52): view at 336, GLSB domain at 400..656
+		return EventDomainOff + EventDomainNameSize
 	}
 	return EventLenCommon
 }
@@ -640,6 +645,61 @@ const (
 	EventSchedGlsbDomainOff  = 848 // the GLSB domain's own name, wire format
 	EventSchedGlsbDomainSize = 256
 )
+
+// Not-scheduled event (type 10, state.dat 7.1, 52_not_glsb_reason_event.md).
+// The common part (data[0..272)) is the one of every type; the fixed fields
+// follow at 272, the view name at 336 and the GLSB domain's own name at 400
+// (256 bytes, UTF-8 text like types 1, 2, 7): len 656.
+const (
+	EventTypeNotSched uint16 = 10
+
+	EventNotSchedReasonOff = 272 // u8, EventNotSchedReason*
+	EventNotSchedFlagsOff  = 273 // u8, reserved, written 0
+	EventNotSchedMergedOff = 276 // u32, occurrences the event stands for (1 based)
+)
+
+// Reasons of a type 10 event (data[272]).
+const (
+	NotSchedDisabled      uint8 = 1 // the domain is disabled (in glsb.snap DISABLED_NAME_INDEX)
+	NotSchedGlobalOff     uint8 = 2 // smart_enable = 0 / CLXG_WHY_DISABLED
+	NotSchedSecurity      uint8 = 3 // handled by the security module before GLSB
+	NotSchedOutsideWindow uint8 = 4 // CLXG_WHY_OUTSIDE_WINDOW
+	NotSchedLocalResolve  uint8 = 5 // CLXG_WHY_LOCAL_RESOLVE
+	NotSchedBadMode       uint8 = 6 // CLXG_WHY_BAD_MODE
+	NotSchedNoMemory      uint8 = 7 // CLXG_WHY_NO_MEMORY
+)
+
+// NotSchedEvent is the decoded type 10 event.
+type NotSchedEvent struct {
+	QName      string // the actual query name (an alias when queried through one)
+	GlsbDomain string // the GLSB domain's own name (empty when unknown, e.g. a disabled alias)
+	Reason     uint8
+	Flags      uint8
+	Merged     uint32 // occurrences this event stands for, at least 1
+	View       string
+}
+
+// NotSched decodes a type 10 event; ok is false for another type.
+func (e *STEvent) NotSched() (n NotSchedEvent, ok bool) {
+	if e.Type != EventTypeNotSched {
+		return n, false
+	}
+	d := e.Data[:]
+	ln := int(d[4])
+	if ln > 248 {
+		ln = 248
+	}
+	n.QName = WireToText(d[24 : 24+ln])
+	n.GlsbDomain = eventField(e, EventDomainOff, EventDomainNameSize)
+	n.Reason = d[EventNotSchedReasonOff]
+	n.Flags = d[EventNotSchedFlagsOff]
+	n.Merged = binary.LittleEndian.Uint32(d[EventNotSchedMergedOff:])
+	if n.Merged == 0 {
+		n.Merged = 1
+	}
+	n.View = eventField(e, EventViewOff, EventNameSize)
+	return n, true
+}
 
 // Event kinds of type 9 (data[272]).
 const (

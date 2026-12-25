@@ -64,8 +64,8 @@ func TestGrayDay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Header.FormatMajor != 7 || s.Header.FormatMinor != 0 {
-		t.Fatalf("version %d.%d, want 7.0", s.Header.FormatMajor, s.Header.FormatMinor)
+	if s.Header.FormatMajor != 7 || s.Header.FormatMinor != 1 {
+		t.Fatalf("version %d.%d, want 7.1", s.Header.FormatMajor, s.Header.FormatMinor)
 	}
 	if SizeSTGrayDay != 48 || STGrayDaySlots != 65536 {
 		t.Fatalf("SizeSTGrayDay = %d, slots = %d", SizeSTGrayDay, STGrayDaySlots)

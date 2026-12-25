@@ -13,8 +13,8 @@ func TestTrustEcsOnlyFieldLayout(t *testing.T) {
 	if b[48] != 1 || b[49] != 1 {
 		t.Errorf("sec global prefer/trust bytes %d %d, want 1 1", b[48], b[49])
 	}
-	if SecFormatMajor != 5 || SecFormatMinor != 2 {
-		t.Errorf("sec version %d.%d, want 5.2", SecFormatMajor, SecFormatMinor)
+	if SecFormatMajor != 5 || SecFormatMinor != 3 {
+		t.Errorf("sec version %d.%d, want 5.3", SecFormatMajor, SecFormatMinor)
 	}
 
 	if (GlsbGlobalRec{TrustEcsOnly: 1}).TrustEcsOnly != 1 {
@@ -23,8 +23,8 @@ func TestTrustEcsOnlyFieldLayout(t *testing.T) {
 	if b2u(true) != 1 {
 		t.Error("b2u")
 	}
-	if GlsbFormatMajor != 4 || GlsbFormatMinor != 1 {
-		t.Errorf("glsb version %d.%d, want 4.1", GlsbFormatMajor, GlsbFormatMinor)
+	if GlsbFormatMajor != 4 || GlsbFormatMinor != 2 {
+		t.Errorf("glsb version %d.%d, want 4.2", GlsbFormatMajor, GlsbFormatMinor)
 	}
 	g := GlsbGlobal{PreferEcs: true, TrustEcsOnly: true}
 	if !g.TrustEcsOnly || !g.PreferEcs {

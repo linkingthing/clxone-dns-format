@@ -63,7 +63,14 @@ type SecGlobal struct {
 	// 防护配置 5.6, 05_sec.md 3.5); false = an empty ECS_SOURCES list trusts
 	// every ECS, true = an empty list trusts none (packet source only).
 	TrustEcsOnly uint8
-	_reserved    [14]byte
+	// NotSchedMergeS (5.3, offset 50): the least seconds between two
+	// not-scheduled events (type 10) of one (reason, query name), 1..3600;
+	// 0 = 60 in the plugin (52_not_glsb_reason_event.md).
+	NotSchedMergeS uint16
+	// NotSchedRatePerS (5.3, offset 52): the process-wide rate of
+	// not-scheduled events, per second, 1..100000; 0 = 200 in the plugin.
+	NotSchedRatePerS uint32
+	_reserved        [8]byte
 }
 
 // Protection modes, sec_global.attack_mode (05_sec.md 3.1, 11-18).
@@ -85,6 +92,9 @@ const (
 	// "scheduling changes" includes the anomalies); levels off / anomalies
 	// / changes = 0 / bit 1 / bits 1 and 2.
 	EventLogSchedChange uint32 = 1 << 2
+	// EventLogNotSched (5.3, 12-25): not-scheduled events (type 10), an
+	// independent switch (52_not_glsb_reason_event.md); off by default.
+	EventLogNotSched uint32 = 1 << 3
 )
 
 // SecFormatMajor is the sec.snap format major version (2 since 11-18:
@@ -109,7 +119,9 @@ const (
 	// PreferEcs and the optional ECS_SOURCES section (19, ecssource.go),
 	// CAPACITY SecEventRingSlots/SchedEventRingSlots/SchedTrackEntries (4.2).
 	// 2 since 12-07: GLOBAL TrustEcsOnly at offset 49 (5.2); 0 reads as off.
-	SecFormatMinor uint16 = 2
+	// 3 since 12-25: GLOBAL NotSchedMergeS at offset 50 (0 = 60) and
+	// NotSchedRatePerS at offset 52 (0 = 200); event_log_mask bit 3.
+	SecFormatMinor uint16 = 3
 )
 
 type SecCapacity struct {
@@ -449,6 +461,8 @@ func encodeSecGlobal(g *SecGlobal) []byte {
 	le.PutUint32(b[44:], g.SchedChangeIntervalS)
 	b[48] = g.PreferEcs
 	b[49] = g.TrustEcsOnly
+	le.PutUint16(b[50:], g.NotSchedMergeS)
+	le.PutUint32(b[52:], g.NotSchedRatePerS)
 	return b
 }
 
@@ -600,7 +614,8 @@ func DefaultSecParams() *SecParams {
 		AttackMode: AttackModeOff, AggV4Prefix: 24, AggV6Prefix: 64, // 04 全局配置 1 (11-20): off
 		WindowS: 60, OnlineIdleS: 3600, DomainIdleS: 3600, ViolationKeepS: 86400, // 14_limits 1a (11-25)
 		NodataSOATTL: 60, NodataSOAMinimum: 60,
-		EventLogMask: 0, // security and scheduling logs off (11_event_log_requirements 7.1, 11-23)
+		EventLogMask:   0,                         // security and scheduling logs off (11_event_log_requirements 7.1, 11-23)
+		NotSchedMergeS: 60, NotSchedRatePerS: 200, // 52_not_glsb_reason_event.md defaults (5.3)
 	}
 	p.Capacity = SecCapacity{OnlineSlots: 262144, DomainSlots: 262144, CacheBudgetMB: 64, GlsbStatSlots: 65536, CmdRingSlots: 1024, EventRingSlots: 65536}
 	// next/docs/04_sec_requirements.md DDoS: Dos 100/100/100/100, DDos 1000/1000/100/1000

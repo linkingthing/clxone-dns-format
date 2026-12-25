@@ -39,6 +39,9 @@ const (
 	GlsbSectionTopoRuleClass uint32 = 23
 	GlsbSectionTopoDstUses   uint32 = 24
 	GlsbSectionTopoDstBits   uint32 = 25
+	// 4.2 (12-25): optional disabled-name index (52_not_glsb_reason_event.md);
+	// a 4.1 reader ignores it.
+	GlsbSectionDisabledNameIndex uint32 = 26
 )
 
 const (
@@ -60,6 +63,8 @@ const (
 	SizeGlsbTopoIdxGroup = 64
 	SizeGlsbTopoKey      = 32
 	SizeGlsbTopoDstUse   = 8
+
+	SizeGlsbDisabledName = 32
 )
 
 // GlsbNone marks "no row" and "no health slot" (01_glsb_snapshot.md 5, 7).
@@ -75,7 +80,9 @@ const GlsbNone uint32 = 0xFFFFFFFF
 const (
 	GlsbFormatMajor uint16 = 4
 	// 1 since 12-07: GLOBAL TrustEcsOnly at offset 49 (4.1); 0 reads as off.
-	GlsbFormatMinor uint16 = 1
+	// 2 since 12-25: optional section 26 DISABLED_NAME_INDEX (4.2): names of
+	// disabled GLSB domains for the not-scheduled event (type 10).
+	GlsbFormatMinor uint16 = 2
 )
 
 // View recursion scheduling algorithms (01_glsb_snapshot.md 14).
@@ -195,6 +202,23 @@ type GlsbNameSlotRec struct {
 	TypesCount uint32
 	NameID     uint32
 	_          uint32
+}
+
+// GlsbDisabledNameRec mirrors struct glsb_disabled_name (4.2, section 26).
+// The table is open addressing with the NAME_INDEX hash (FNV-1a 64 over the
+// lower-case wire name, seed name_hash_seed); name_len == 0 is an empty slot.
+type GlsbDisabledNameRec struct {
+	Hash     uint64
+	NameOff  uint32
+	NameLen  uint16
+	IsAlias  uint8
+	_        uint8
+	StableID uint32
+	RRType   uint16
+	_        uint16
+	// The C struct's tail padding (u64 alignment): sizeof is 32.
+	_ uint32
+	_ uint32
 }
 
 type GlsbAlgsetRec struct {
@@ -376,6 +400,10 @@ type GlsbSnapshot struct {
 	// NameIDs maps GlsbNameKey of every domain name and alias to its
 	// stable number (00_common.md 8.1), which keys the resolution cache.
 	NameIDs map[string]uint32
+	// DisabledDomains are the configured but disabled GLSB domains (4.2):
+	// only their names (own name and aliases), record type and stable id
+	// go into section 26 DISABLED_NAME_INDEX (52_not_glsb_reason_event.md).
+	DisabledDomains []GlsbDisabledDomain
 	// NoTopoIndex leaves the topology index (10.4) out of the file, so
 	// the plugin scans the rules in order; tools and tests only.
 	NoTopoIndex bool
@@ -405,6 +433,15 @@ func GlsbNumberNames(s *GlsbSnapshot) {
 			}
 		}
 	}
+}
+
+// GlsbDisabledDomain is one disabled GLSB domain for section 26 (4.2):
+// the domain's own name and its aliases, its record type and stable id.
+type GlsbDisabledDomain struct {
+	StableID uint32
+	RRType   uint16
+	Name     string
+	Aliases  []string
 }
 
 type GlsbGlobal struct {
@@ -1017,6 +1054,79 @@ func BuildGlsb(s *GlsbSnapshot, version uint64, producer string, geoVersion uint
 			TsMode: v.TsMode, TsStart: v.TsStart, TsEnd: v.TsEnd})
 	}
 
+	// Disabled names (section 26, 4.2): one entry per name and record type,
+	// own names and aliases; a bad name, a missing stable id or a conflict
+	// with an enabled or earlier disabled name of the same type (or a
+	// CNAME) leaves that disabled domain out with a warning.
+	type disabledEnt struct {
+		wire   []byte
+		alias  bool
+		id     uint32
+		rrtype uint16
+	}
+	var dents []disabledEnt
+	for _, dd := range s.DisabledDomains {
+		bad := ""
+		if dd.StableID == 0 {
+			bad = "stable id 0"
+		}
+		if bad == "" && dd.RRType == 0 {
+			bad = "record type 0"
+		}
+		var keys []disabledEnt
+		seen := map[string]bool{}
+		for k, n := range append([]string{dd.Name}, dd.Aliases...) {
+			if bad != "" {
+				break
+			}
+			w, err := NameToWire(n)
+			if err != nil {
+				bad = err.Error()
+				break
+			}
+			if seen[string(w)] {
+				continue
+			}
+			seen[string(w)] = true
+			for _, o := range dents {
+				if string(o.wire) == string(w) && (o.rrtype == dd.RRType || o.rrtype == 5 || dd.RRType == 5) {
+					bad = fmt.Sprintf("name %s already used by disabled domain %d (type %d)", n2t(w), o.id, o.rrtype)
+				}
+			}
+			if ent := names[string(w)]; ent != nil {
+				for _, r := range ent.rows {
+					o := &s.Domains[r]
+					if o.RRType == dd.RRType || o.RRType == 5 || dd.RRType == 5 {
+						bad = fmt.Sprintf("name %s already used by enabled domain %d (type %d)", n2t(w), o.StableID, o.RRType)
+					}
+				}
+			}
+			if bad != "" {
+				break
+			}
+			keys = append(keys, disabledEnt{wire: w, alias: k != 0, id: dd.StableID, rrtype: dd.RRType})
+		}
+		if bad != "" {
+			warn = append(warn, fmt.Sprintf("disabled domain %d %s: %s, left out", dd.StableID, dd.Name, bad))
+			continue
+		}
+		dents = append(dents, keys...)
+	}
+	var dtab []GlsbDisabledNameRec
+	if len(dents) > 0 {
+		dslots := slotsFor(len(dents))
+		dtab = make([]GlsbDisabledNameRec, dslots)
+		for _, ent := range dents {
+			h := fnv1a64(s.Global.NameHashSeed, ent.wire)
+			i := uint32(h) & (dslots - 1)
+			for dtab[i].NameLen != 0 {
+				i = (i + 1) & (dslots - 1)
+			}
+			dtab[i] = GlsbDisabledNameRec{Hash: h, NameOff: e.blob.add(ent.wire, false), NameLen: uint16(len(ent.wire)),
+				IsAlias: b2u(ent.alias), StableID: ent.id, RRType: ent.rrtype}
+		}
+	}
+
 	g := s.Global
 	global := GlsbGlobalRec{SmartEnable: b2u(g.SmartEnable), FallbackIgnoreProbe: b2u(g.FallbackIgnoreProbe),
 		EcsV4Max: g.EcsV4Max, EcsV6Max: g.EcsV6Max, NameHashSeed: g.NameHashSeed, NameSlotCount: slots,
@@ -1065,6 +1175,9 @@ func BuildGlsb(s *GlsbSnapshot, version uint64, producer string, geoVersion uint
 		addFill(GlsbSectionTopoRuleClass, 0, 4, uint32(len(ti.class)), ti.class)
 		addFill(GlsbSectionTopoDstUses, 0, SizeGlsbTopoDstUse, uint32(len(ti.uses)), ti.uses)
 		addFill(GlsbSectionTopoDstBits, 0, 8, uint32(len(ti.bits)), ti.bits)
+	}
+	if len(dtab) > 0 {
+		addFill(GlsbSectionDisabledNameIndex, 0, SizeGlsbDisabledName, uint32(len(dtab)), dtab)
 	}
 	data, err := b.Build()
 	return data, warn, err
