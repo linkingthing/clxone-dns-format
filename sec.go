@@ -70,7 +70,20 @@ type SecGlobal struct {
 	// NotSchedRatePerS (5.3, offset 52): the process-wide rate of
 	// not-scheduled events, per second, 1..100000; 0 = 200 in the plugin.
 	NotSchedRatePerS uint32
-	_reserved        [8]byte
+	// SchedAbnormalMergeS (5.4, offset 56, plan 57): the least seconds
+	// between two scheduling anomaly events (types 1, 2, 7) of one key,
+	// 1..3600; 0 = 60 in the plugin. Only read with EventLogSchedule.
+	SchedAbnormalMergeS uint16
+	_pad2               uint16 // offset 58, written 0
+	// SchedAbnormalRatePerS (5.4, offset 60): the process-wide rate of
+	// scheduling anomaly events (types 1, 2, 7), per second, 1..100000;
+	// 0 = 200 in the plugin.
+	SchedAbnormalRatePerS uint32
+	// SchedChangeRatePerS (5.4, offset 64): the process-wide rate of
+	// scheduling change events (type 9), per second, 1..100000; 0 = 500 in
+	// the plugin. Only read with EventLogSchedChange.
+	SchedChangeRatePerS uint32
+	_reserved2          uint32 // offset 68, written 0
 }
 
 // Protection modes, sec_global.attack_mode (05_sec.md 3.1, 11-18).
@@ -121,7 +134,13 @@ const (
 	// 2 since 12-07: GLOBAL TrustEcsOnly at offset 49 (5.2); 0 reads as off.
 	// 3 since 12-25: GLOBAL NotSchedMergeS at offset 50 (0 = 60) and
 	// NotSchedRatePerS at offset 52 (0 = 200); event_log_mask bit 3.
-	SecFormatMinor uint16 = 3
+	// 4 since 12-27: GLOBAL SchedAbnormalMergeS at offset 56 (0 = 60),
+	// SchedAbnormalRatePerS at offset 60 (0 = 200), SchedChangeRatePerS at
+	// offset 64 (0 = 500); the struct grew from 64 to 72 bytes (57
+	// sched_event_abnormal_merge.md; no compatibility: the plugin requires
+	// a GLOBAL section of at least 72 bytes, a 64-byte 5.3 file reads as no
+	// GLOBAL).
+	SecFormatMinor uint16 = 4
 )
 
 type SecCapacity struct {
@@ -351,7 +370,7 @@ type SecCacheProtect struct {
 
 // Sizes of the C structures; mirrored here so the encoder can assert.
 const (
-	SizeSecGlobal       = 64
+	SizeSecGlobal       = 72 // 64 in 5.3
 	SizeSecCapacity     = 48
 	SizeSecAction       = 64
 	SizeSecExemptNet    = 24
@@ -463,6 +482,11 @@ func encodeSecGlobal(g *SecGlobal) []byte {
 	b[49] = g.TrustEcsOnly
 	le.PutUint16(b[50:], g.NotSchedMergeS)
 	le.PutUint32(b[52:], g.NotSchedRatePerS)
+	le.PutUint16(b[56:], g.SchedAbnormalMergeS)
+	// 58..59 _pad2: written 0
+	le.PutUint32(b[60:], g.SchedAbnormalRatePerS)
+	le.PutUint32(b[64:], g.SchedChangeRatePerS)
+	// 68..71 _reserved2: written 0
 	return b
 }
 
@@ -616,6 +640,7 @@ func DefaultSecParams() *SecParams {
 		NodataSOATTL: 60, NodataSOAMinimum: 60,
 		EventLogMask:   0,                         // security and scheduling logs off (11_event_log_requirements 7.1, 11-23)
 		NotSchedMergeS: 60, NotSchedRatePerS: 200, // 52_not_glsb_reason_event.md defaults (5.3)
+		SchedAbnormalMergeS: 60, SchedAbnormalRatePerS: 200, SchedChangeRatePerS: 500, // 57_sched_event_abnormal_merge.md defaults (5.4)
 	}
 	p.Capacity = SecCapacity{OnlineSlots: 262144, DomainSlots: 262144, CacheBudgetMB: 64, GlsbStatSlots: 65536, CmdRingSlots: 1024, EventRingSlots: 65536}
 	// next/docs/04_sec_requirements.md DDoS: Dos 100/100/100/100, DDos 1000/1000/100/1000

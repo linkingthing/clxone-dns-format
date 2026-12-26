@@ -113,6 +113,44 @@ func (e *STEvent) DenyMerged() uint32 {
 	return n
 }
 
+// Scheduling anomaly events (types 1, 2, 7) carry at data[280] (type 1),
+// data[284] (type 2) and data[276] (type 7) a u32 (little-endian), the
+// number of occurrences the event stands for, 1 based (04 section 8.3,
+// state.dat 7.2, plan 57 sched_event_abnormal_merge.md). The bytes were
+// written 0 before 7.2 and the len of each type did not change (784 / 848 /
+// 656). 0 reads as 0 (the page shows "—"), not as 1.
+const (
+	EventSchedFailMergedOff      = 280 // type 1: scheduling failure NODATA
+	EventSchedStaleMergedOff     = 284 // type 2: selected health-stale member
+	EventSchedFailRcodeMergedOff = 276 // type 7: failed response code rewritten
+)
+
+// EventSchedMergedOff is the data offset of the merged count of a
+// scheduling anomaly event type, or 0 for any other type.
+func EventSchedMergedOff(eventType uint16) int {
+	switch eventType {
+	case 1:
+		return EventSchedFailMergedOff
+	case 2:
+		return EventSchedStaleMergedOff
+	case 7:
+		return EventSchedFailRcodeMergedOff
+	}
+	return 0
+}
+
+// SchedMerged returns the number of occurrences a scheduling anomaly event
+// (type 1, 2, 7) stands for (state.dat 7.2, plan 57). It returns 0 for
+// another type, when Len does not cover the 4 bytes (a shorter event) and
+// when the writer wrote 0; 0 is not read as 1.
+func (e *STEvent) SchedMerged() uint32 {
+	off := EventSchedMergedOff(e.Type)
+	if off == 0 || off+4 > len(e.Data) || int(e.Len) < off+4 {
+		return 0
+	}
+	return binary.LittleEndian.Uint32(e.Data[off:])
+}
+
 // StateFormatMajor is the state.dat format major version this library
 // reads and the plugin writes (04 section 9). 7 (7.0, 12-24): required
 // section 15 GRAY_DAY added (the gray daily limit counts in a table of
@@ -133,10 +171,12 @@ func (e *STEvent) DenyMerged() uint32 {
 // 3.1 (12-07) made st_online byte 27 (was padding) BanReason.
 // 7.1 (12-25): scheduling event type 10 (not scheduled: the query was a
 // configured GLSB domain but did not enter GLSB scheduling, 52_not_glsb_reason_event.md);
-// layout unchanged, only a new event type.
+// layout unchanged, only a new event type. 7.2 (12-27, plan 57
+// sched_event_abnormal_merge.md): types 1, 2, 7 carry u32 merged at 280 /
+// 284 / 276 in bytes written 0 before; len unchanged, layout unchanged.
 const (
 	StateFormatMajor uint16 = 7
-	StateFormatMinor uint16 = 1
+	StateFormatMinor uint16 = 2
 )
 
 // BanReasonNone is STOnline.BanReason with no entry ban (04 section 4, 3.1).

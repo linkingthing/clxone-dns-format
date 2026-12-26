@@ -137,22 +137,22 @@ func TestGlsbDisabledNameIndex(t *testing.T) {
 }
 
 func TestSecNotSchedFields(t *testing.T) {
-	if SecFormatMajor != 5 || SecFormatMinor != 3 {
-		t.Fatalf("sec version %d.%d, want 5.3", SecFormatMajor, SecFormatMinor)
+	if SecFormatMajor != 5 || SecFormatMinor != 4 {
+		t.Fatalf("sec version %d.%d, want 5.4", SecFormatMajor, SecFormatMinor)
 	}
 	if EventLogNotSched != 1<<3 {
 		t.Errorf("EventLogNotSched = %#x, want bit 3", EventLogNotSched)
 	}
 	g := SecGlobal{PreferEcs: 1, TrustEcsOnly: 1, NotSchedMergeS: 0x1234, NotSchedRatePerS: 0x89abcdef}
 	b := encodeSecGlobal(&g)
-	if len(b) != SizeSecGlobal || SizeSecGlobal != 64 {
-		t.Fatalf("sec global size %d, want 64", len(b))
+	if len(b) != SizeSecGlobal || SizeSecGlobal != 72 {
+		t.Fatalf("sec global size %d, want 72", len(b))
 	}
 	le := binary.LittleEndian
 	if le.Uint16(b[50:]) != 0x1234 || le.Uint32(b[52:]) != 0x89abcdef {
 		t.Errorf("bytes 50..55 = %x, want 3412efcdab89", b[50:56])
 	}
-	for i := 56; i < 64; i++ {
+	for _, i := range []int{58, 59, 68, 69, 70, 71} {
 		if b[i] != 0 {
 			t.Errorf("reserved byte %d = %d", i, b[i])
 		}
@@ -168,14 +168,14 @@ func TestSecNotSchedFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.Header.FormatMinor != 3 {
-		t.Errorf("sec.snap minor %d, want 3", f.Header.FormatMinor)
+	if f.Header.FormatMinor != 4 {
+		t.Errorf("sec.snap minor %d, want 4", f.Header.FormatMinor)
 	}
 }
 
 func TestNotSchedEventDecode(t *testing.T) {
-	if StateFormatMajor != 7 || StateFormatMinor != 1 {
-		t.Fatalf("state version %d.%d, want 7.1", StateFormatMajor, StateFormatMinor)
+	if StateFormatMajor != 7 || StateFormatMinor != 2 {
+		t.Fatalf("state version %d.%d, want 7.2", StateFormatMajor, StateFormatMinor)
 	}
 	if EventLen(EventTypeNotSched) != 656 {
 		t.Fatalf("EventLen(10) = %d, want 656", EventLen(EventTypeNotSched))

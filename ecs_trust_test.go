@@ -13,8 +13,8 @@ func TestTrustEcsOnlyFieldLayout(t *testing.T) {
 	if b[48] != 1 || b[49] != 1 {
 		t.Errorf("sec global prefer/trust bytes %d %d, want 1 1", b[48], b[49])
 	}
-	if SecFormatMajor != 5 || SecFormatMinor != 3 {
-		t.Errorf("sec version %d.%d, want 5.3", SecFormatMajor, SecFormatMinor)
+	if SecFormatMajor != 5 || SecFormatMinor != 4 {
+		t.Errorf("sec version %d.%d, want 5.4", SecFormatMajor, SecFormatMinor)
 	}
 
 	if (GlsbGlobalRec{TrustEcsOnly: 1}).TrustEcsOnly != 1 {
