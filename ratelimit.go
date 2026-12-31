@@ -244,11 +244,16 @@ func encodeRateLimits(rl *SecRateLimits) (map[uint32][]byte, *SecRateInfo, error
 
 	recs := make([]SecRateRule, len(rl.Rules))
 	ruleNames := make([]byte, len(rl.Rules)*SizeSecRateRuleName)
+	seenID := make(map[uint32]bool, len(rl.Rules))
 	for i := range rl.Rules {
 		r := &rl.Rules[i]
 		if err := CheckRateRule(r); err != nil {
 			return nil, nil, err
 		}
+		if seenID[r.RuleID] {
+			return nil, nil, fmt.Errorf("rate rule: stable id %d used twice", r.RuleID)
+		}
+		seenID[r.RuleID] = true
 		idx := uint32(i)
 		copy(ruleNames[i*SizeSecRateRuleName:], TruncUTF8(r.Name, EventNameMax))
 		recs[i] = SecRateRule{RuleID: r.RuleID, QPS: r.QPS, Mode: r.Mode, Action: r.Action, SrcKind: r.SrcKind}

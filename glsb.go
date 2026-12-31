@@ -773,6 +773,91 @@ func (e *glsbEnc) checkDomain(d *GlsbDomain) error {
 	return nil
 }
 
+// checkGlsbStableIDs checks the stable numbers of the objects in a snapshot
+// (00_common.md 8.1): every domain, pool, service, record, topology group
+// and topology rule has a non-zero number, no two objects of one kind share
+// one, and a topology data center condition carries a non-zero data center
+// number. Disabled domains with number 0 keep their own handling in the
+// disabled name index (warned and left out there).
+func checkGlsbStableIDs(s *GlsbSnapshot) error {
+	seen := map[string]map[uint32]bool{}
+	check := func(key, kind, name string, id uint32) error {
+		if id == 0 {
+			return fmt.Errorf("%s %q: stable id is 0", kind, name)
+		}
+		m := seen[key]
+		if m == nil {
+			m = map[uint32]bool{}
+			seen[key] = m
+		}
+		if m[id] {
+			return fmt.Errorf("%s %q: stable id %d used twice", kind, name, id)
+		}
+		m[id] = true
+		return nil
+	}
+	for _, d := range s.Domains {
+		if err := check("domain", "domain", d.Name, d.StableID); err != nil {
+			return err
+		}
+	}
+	for _, d := range s.DisabledDomains {
+		if d.StableID == 0 {
+			continue
+		}
+		if err := check("domain", "disabled domain", d.Name, d.StableID); err != nil {
+			return err
+		}
+	}
+	for _, v := range s.Services {
+		if err := check("service", "service", v.Name, v.StableID); err != nil {
+			return err
+		}
+	}
+	for _, v := range s.Records {
+		if err := check("record", "record", v.Text, v.StableID); err != nil {
+			return err
+		}
+	}
+	for _, v := range s.Pools {
+		if err := check("pool", "pool", v.Name, v.StableID); err != nil {
+			return err
+		}
+	}
+	for _, g := range s.TopoGroups {
+		if err := check("topology_group", "topology group", g.Name, g.StableID); err != nil {
+			return err
+		}
+	}
+	for _, g := range s.TopoGroups {
+		for _, r := range g.Rules {
+			if err := check("topology_rule", "topology rule", r.Name, r.StableID); err != nil {
+				return err
+			}
+			for _, c := range r.Src {
+				if c.Kind == GlsbCondDataCenter && hasZeroID(c.IDs) {
+					return fmt.Errorf("topology rule %q: data center stable id is 0", r.Name)
+				}
+			}
+			for _, c := range r.Dst {
+				if c.Kind == GlsbCondDataCenter && hasZeroID(c.IDs) {
+					return fmt.Errorf("topology rule %q: data center stable id is 0", r.Name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func hasZeroID(ids []uint32) bool {
+	for _, id := range ids {
+		if id == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 type glsbName struct {
 	wire    []byte
 	id      uint32
@@ -785,8 +870,12 @@ type glsbName struct {
 // domains with the same name and type, a CNAME sharing its name, bad
 // references) are left out and reported as warnings; problems in pools,
 // services, records or topology make the build fail, since domains refer to
-// them by index and a partial table would be wrong.
+// them by index and a partial table would be wrong. A missing or repeated
+// stable number in any kind is an error.
 func BuildGlsb(s *GlsbSnapshot, version uint64, producer string, geoVersion uint64) ([]byte, []string, error) {
+	if err := checkGlsbStableIDs(s); err != nil {
+		return nil, nil, err
+	}
 	var warn []string
 	e := &glsbEnc{s: s, strs: newPool(true), blob: newPool(false)}
 
