@@ -59,8 +59,8 @@ func TestGlsbStatPoolRow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Header.FormatMajor != 7 || s.Header.FormatMinor != 2 {
-		t.Fatalf("version %d.%d, want 7.2", s.Header.FormatMajor, s.Header.FormatMinor)
+	if s.Header.FormatMajor != 7 || s.Header.FormatMinor != 3 {
+		t.Fatalf("version %d.%d, want 7.3", s.Header.FormatMajor, s.Header.FormatMinor)
 	}
 	var got []STGlsbStat
 	if skipped := s.EachGlsbStat(func(_ uint32, g *STGlsbStat) { got = append(got, *g) }); skipped != 0 || len(got) != 3 {

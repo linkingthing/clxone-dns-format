@@ -118,8 +118,8 @@ func TestSecSchedAbnormalFields(t *testing.T) {
 // state.dat 7.2 (57_sched_event_abnormal_merge.md): types 1, 2, 7 carry
 // u32 merged at data[280], data[284] and data[276]; len unchanged.
 func TestSchedMerged(t *testing.T) {
-	if StateFormatMajor != 7 || StateFormatMinor != 2 {
-		t.Fatalf("state version %d.%d, want 7.2", StateFormatMajor, StateFormatMinor)
+	if StateFormatMajor != 7 || StateFormatMinor != 3 {
+		t.Fatalf("state version %d.%d, want 7.3", StateFormatMajor, StateFormatMinor)
 	}
 	for typ, want := range map[uint16]uint16{1: 784, 2: 848, 7: 656} {
 		if got := EventLen(typ); got != want {

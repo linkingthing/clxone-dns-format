@@ -10,7 +10,7 @@ import (
 // Names in events (04 8.3, state.dat 2.0): fixed fields, len per type, a
 // name read only when len covers it.
 func TestEventNames(t *testing.T) {
-	want := map[uint16]uint16{1: 784, 2: 848, 3: 400, 4: 400, 5: 400, 6: 400, 7: 656, 8: 720, 9: 1104}
+	want := map[uint16]uint16{1: 784, 2: 848, 3: 400, 4: 400, 5: 400, 6: 400, 7: 656, 8: 720, 9: 1360}
 	for typ, n := range want {
 		if got := EventLen(typ); got != n {
 			t.Errorf("EventLen(%d) = %d, want %d", typ, got, n)
@@ -99,11 +99,11 @@ func TestStateMajor(t *testing.T) {
 		t.Fatalf("6.1: %v", err)
 	}
 	h, err := parseHeader(img, FileState, func(uint16) bool { return true })
-	if err != nil || h.FormatMajor != 7 || h.FormatMinor != StateFormatMinor || SizeSTEvent != 1152 {
+	if err != nil || h.FormatMajor != 7 || h.FormatMinor != StateFormatMinor || SizeSTEvent != 1408 {
 		t.Fatalf("header %+v %v, event %d", h, err, SizeSTEvent)
 	}
-	if StateFormatMajor != 7 || StateFormatMinor != 2 {
-		t.Fatalf("state version = %d.%d, want 7.2", StateFormatMajor, StateFormatMinor)
+	if StateFormatMajor != 7 || StateFormatMinor != 3 {
+		t.Fatalf("state version = %d.%d, want 7.3", StateFormatMajor, StateFormatMinor)
 	}
 	h.FormatMajor, h.FormatMinor = 6, 1
 	hb, err := marshalHeader(h, binary.LittleEndian.Uint32(img[52:]))

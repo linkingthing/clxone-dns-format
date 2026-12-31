@@ -18,8 +18,8 @@ func TestSchedMergedStateRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Header.FormatMajor != 7 || s.Header.FormatMinor != 2 {
-		t.Fatalf("state header %d.%d, want 7.2", s.Header.FormatMajor, s.Header.FormatMinor)
+	if s.Header.FormatMajor != 7 || s.Header.FormatMinor != 3 {
+		t.Fatalf("state header %d.%d, want 7.3", s.Header.FormatMajor, s.Header.FormatMinor)
 	}
 	ring := s.sections[STSectionSchedEventRing]
 	put := func(seq uint64, typ uint16, ln uint16, merged uint32, off int) {

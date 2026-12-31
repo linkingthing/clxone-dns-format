@@ -84,7 +84,7 @@ func TestEachOnlineAllocs(t *testing.T) {
 
 func sampleEvent(seq uint64) STEvent {
 	ev := STEvent{
-		Seq: seq, TimeMs: 9000 + seq, Type: 9, Len: 1104, Family: 4,
+		Seq: seq, TimeMs: 9000 + seq, Type: 9, Len: 1360, Family: 4,
 		Client: [16]byte{9, 8, 7, 6, 5, 4, 3, 2, 1}, DomainID: 31, RuleID: 32,
 	}
 	for i := range ev.Data {

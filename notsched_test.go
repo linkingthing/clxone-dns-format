@@ -174,8 +174,8 @@ func TestSecNotSchedFields(t *testing.T) {
 }
 
 func TestNotSchedEventDecode(t *testing.T) {
-	if StateFormatMajor != 7 || StateFormatMinor != 2 {
-		t.Fatalf("state version %d.%d, want 7.2", StateFormatMajor, StateFormatMinor)
+	if StateFormatMajor != 7 || StateFormatMinor != 3 {
+		t.Fatalf("state version %d.%d, want 7.3", StateFormatMajor, StateFormatMinor)
 	}
 	if EventLen(EventTypeNotSched) != 656 {
 		t.Fatalf("EventLen(10) = %d, want 656", EventLen(EventTypeNotSched))

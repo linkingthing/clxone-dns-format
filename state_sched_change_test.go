@@ -6,14 +6,15 @@ import (
 	"testing"
 )
 
-// Type 9 (04 8.3, state.dat 5.0, plan 46): len 1104 covers the candidate
-// list at 592..848 and the GLSB domain's own name at 848..1104; the common
-// qname is the actual query name (an alias when queried through one); a len
-// of 848 would hide the domain name.
+// Type 9 (04 8.3, state.dat 7.3): len 1360 covers the candidate list at
+// 592..848, the GLSB domain's own name at 848..1104 and the candidate pool
+// list at 1104..1360; the common qname is the actual query name (an alias
+// when queried through one); a len of 848 would hide the domain name.
 func TestSchedChangeDecode(t *testing.T) {
-	if EventLen(EventTypeSchedChange) != 1104 || EventSchedCandsOff+EventSchedCandsSize != 848 ||
-		EventSchedGlsbDomainOff != 848 || EventSchedGlsbDomainOff+EventSchedGlsbDomainSize != 1104 {
-		t.Fatalf("EventLen(9) = %d, want 1104", EventLen(9))
+	if EventLen(EventTypeSchedChange) != 1360 || EventSchedCandsOff+EventSchedCandsSize != 848 ||
+		EventSchedGlsbDomainOff != 848 || EventSchedGlsbDomainOff+EventSchedGlsbDomainSize != 1104 ||
+		EventSchedPoolsOff != 1104 || EventSchedPoolsOff+EventSchedPoolsSize != 1360 {
+		t.Fatalf("EventLen(9) = %d, want 1360", EventLen(9))
 	}
 	var e STEvent
 	e.Type, e.Len, e.RuleID = 9, EventLen(9), 8
@@ -43,15 +44,25 @@ func TestSchedChangeDecode(t *testing.T) {
 	copy(d[EventSchedPoolRuleName:], "P3")
 	copy(d[EventSchedMemberRuleName:], "M8")
 	copy(d[EventSchedCandsOff:], "10.0.0.1:80, 10.0.0.2:80")
+	d[EventSchedPoolWrittenOff] = 2
+	le.PutUint16(d[EventSchedPoolTotalOff:], 3)
+	copy(d[EventSchedPoolsOff:], "池 X, pool Y")
 	c, ok := e.SchedChange()
 	if !ok || c.QName != "alias.a.com" || c.GlsbDomain != "www.a.com" || c.Kind != 2 ||
 		c.KeySubnet != netip.MustParsePrefix("10.1.2.0/24") ||
 		c.Changed != 0x90 || c.Switches != 3 || c.PoolRuleID != 7 || c.MemberRuleID != 8 || c.HeldS != 42 ||
 		c.Before != (SchedDecision{1, 1, 2, 0, 0, 11}) || c.After != (SchedDecision{4, 0, 0, 2, 6, 12}) ||
 		c.CandTotal != 5 || c.CandWritten != 2 || c.View != "v1" || c.Pool != "池 X" || c.PoolRule != "P3" ||
-		c.MemberRule != "M8" || len(c.Candidates) != 2 || c.Candidates[1] != "10.0.0.2:80" {
+		c.MemberRule != "M8" || len(c.Candidates) != 2 || c.Candidates[1] != "10.0.0.2:80" ||
+		c.PoolWritten != 2 || c.PoolTotal != 3 || len(c.Pools) != 2 || c.Pools[0] != "池 X" || c.Pools[1] != "pool Y" {
 		t.Errorf("decoded %+v", c)
 	}
+	// A short len (the old 1104) hides the candidate pool list.
+	e.Len = 1104
+	if c, _ = e.SchedChange(); c.Pools != nil || c.PoolWritten != 0 || c.PoolTotal != 0 {
+		t.Errorf("len 1104 pool list: %+v", c)
+	}
+	e.Len = EventLen(EventTypeSchedChange)
 	// a full candidate field (no NUL) stays inside data
 	for i := 0; i < EventSchedCandsSize; i++ {
 		d[EventSchedCandsOff+i] = 'x'

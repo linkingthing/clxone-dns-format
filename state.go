@@ -53,7 +53,7 @@ const (
 	SizeSTCounterViewShard = 24
 	SizeSTCounters         = SizeSTCountersHeader + SizeSTCounterShard
 	SizeSTCmd              = 256
-	SizeSTEvent            = 1152 // 5.0 (type 9 glsb_domain, 04 8.3); 896 in 2.0..4.0, 704 in 1.3, 512 before
+	SizeSTEvent            = 1408 // 7.3 (type 9 candidate pool list, 04 8.3); 1152 in 5.0..7.2, 896 in 2.0..4.0, 704 in 1.3, 512 before
 	SizeSTTunClient        = 88
 	SizeSTTunZone          = 1560
 	SizeSTRateStat         = 64
@@ -174,9 +174,14 @@ func (e *STEvent) SchedMerged() uint32 {
 // layout unchanged, only a new event type. 7.2 (12-27, plan 57
 // sched_event_abnormal_merge.md): types 1, 2, 7 carry u32 merged at 280 /
 // 284 / 276 in bytes written 0 before; len unchanged, layout unchanged.
+// 7.3 (12-30): type 9 carries the candidate pool list at 1104..1360 (256
+// bytes, pool names UTF-8, ", " separated, ascending pool stable id),
+// pool_written at 329 and pool_total at 330; type 9 len 1104 -> 1360,
+// st_event 1152 -> 1408, the three event ring strides 1408; the other event
+// types keep their layout (the new area stays 0).
 const (
 	StateFormatMajor uint16 = 7
-	StateFormatMinor uint16 = 2
+	StateFormatMinor uint16 = 3
 )
 
 // BanReasonNone is STOnline.BanReason with no entry ban (04 section 4, 3.1).
@@ -219,8 +224,8 @@ func EventLen(eventType uint16) uint16 {
 		return EventDomainOff + EventDomainNameSize
 	case 8:
 		return EventName1Off + EventNameSize
-	case 9: // its own layout to the end of data: glsb_domain at 848..1104 (EventSchedGlsbDomainOff)
-		return EventSchedGlsbDomainOff + EventSchedGlsbDomainSize
+	case 9: // its own layout to the end of data: candidate pool list at 1104..1360 (EventSchedPoolsOff)
+		return EventSchedPoolsOff + EventSchedPoolsSize
 	case 10: // not scheduled (7.1, 52): view at 336, GLSB domain at 400..656
 		return EventDomainOff + EventDomainNameSize
 	}
@@ -635,7 +640,7 @@ type STEvent struct {
 	Client   [16]byte
 	DomainID uint32
 	RuleID   uint32
-	Data     [1104]byte // 848 in 2.0..4.0, 656 in 1.3, 464 before
+	Data     [1360]byte // 1104 in 5.0..7.2, 848 in 2.0..4.0, 656 in 1.3, 464 before
 }
 
 type STEventCommon struct {
@@ -654,9 +659,11 @@ type STEventCommon struct {
 // one of every type: its query-name field is the actual query name (an alias
 // when queried through one). The fixed fields follow at 272, the names at
 // 336 (view), 400 (pool), 464 (pool rule), 528 (member rule), each 64 bytes,
-// the candidate list at 592 (256 bytes), and the GLSB domain's own name at
-// 848 (256 bytes, wire format): len 1104. data[328] (former via_alias) is
-// reserved, written 0.
+// the candidate list at 592 (256 bytes), the GLSB domain's own name at
+// 848 (256 bytes, wire format) and the candidate pool list at 1104 (256
+// bytes, 7.3): len 1360. data[328] (former via_alias) is reserved, written
+// 0; data[329] pool_written (u8), data[330..331] pool_total (u16),
+// data[332..335] reserved, written 0.
 const (
 	EventTypeSchedChange uint16 = 9
 
@@ -684,6 +691,10 @@ const (
 	EventSchedCandsSize      = 256
 	EventSchedGlsbDomainOff  = 848 // the GLSB domain's own name, wire format
 	EventSchedGlsbDomainSize = 256
+	EventSchedPoolWrittenOff = 329  // u8, 7.3: candidate pool names written
+	EventSchedPoolTotalOff   = 330  // u16, 7.3: candidate pools in total
+	EventSchedPoolsOff       = 1104 // 7.3: candidate pool list, 256 bytes
+	EventSchedPoolsSize      = 256
 )
 
 // Not-scheduled event (type 10, state.dat 7.1, 52_not_glsb_reason_event.md).
@@ -792,6 +803,9 @@ type SchedChange struct {
 	PoolRule      string
 	MemberRule    string
 	Candidates    []string // in the order written (ascending member stable id)
+	PoolWritten   uint8    // 7.3: candidate pool names written
+	PoolTotal     uint16   // 7.3: candidate pools in total
+	Pools         []string // 7.3: candidate pool names written (ascending pool stable id)
 }
 
 func eventField(e *STEvent, off, size int) string {
@@ -845,6 +859,13 @@ func (e *STEvent) SchedChange() (c SchedChange, ok bool) {
 	c.MemberRule = eventField(e, EventSchedMemberRuleName, EventNameSize)
 	if s := eventField(e, EventSchedCandsOff, EventSchedCandsSize); s != "" {
 		c.Candidates = strings.Split(s, ", ")
+	}
+	if int(e.Len) >= EventSchedPoolsOff+EventSchedPoolsSize {
+		c.PoolTotal = le.Uint16(d[EventSchedPoolTotalOff:])
+		c.PoolWritten = d[EventSchedPoolWrittenOff]
+		if s := eventField(e, EventSchedPoolsOff, EventSchedPoolsSize); s != "" {
+			c.Pools = strings.Split(s, ", ")
+		}
 	}
 	return c, true
 }
